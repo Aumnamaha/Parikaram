@@ -40,7 +40,7 @@ function SpaceIcon({ name }: { name: string }) {
 export function Sidebar({ snap, onRefresh, collapsed, onToggleCollapse, profiles = [], activeProfileId = "default" }: SidebarProps) {
   const [showSpaceCreator, setShowSpaceCreator] = useState(false);
   const [newSpaceName, setNewSpaceName] = useState("");
-  const [_newSpaceIcon, _setNewSpaceIcon] = useState("folder");
+  const [newSpaceIcon] = useState("folder");
   const [newSpaceColor, setNewSpaceColor] = useState("#6366f1");
 
   /* snap is always non-null — App.tsx initializes DEFAULT_SNAPSHOT */
@@ -58,7 +58,7 @@ export function Sidebar({ snap, onRefresh, collapsed, onToggleCollapse, profiles
   const handleCreateSpace = async () => {
     if (!newSpaceName.trim()) return;
     try {
-      await invoke("create_space", { name: newSpaceName, icon: _newSpaceIcon, color: newSpaceColor });
+      await invoke("create_space", { name: newSpaceName, icon: newSpaceIcon, color: newSpaceColor });
       setShowSpaceCreator(false);
       setNewSpaceName("");
       onRefresh();

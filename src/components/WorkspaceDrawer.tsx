@@ -1,7 +1,8 @@
-import { useState, useRef, useEffect } from "react";
+import { useState, useRef, useEffect, useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Search, X, Plus, Trash2, Check, Clock } from "lucide-react";
 import type { HistoryEntry, NoteEntry, TaskEntry, DrawerTab } from "../types/store";
+import type { DragRegionStyle } from "../types/style";
 
 interface WorkspaceDrawerProps {
   open: boolean;
@@ -14,7 +15,7 @@ export function WorkspaceDrawer({ open, activeTab, onClose, onTabChange }: Works
   if (!open) return null;
 
   return (
-    <div className="w-80 flex-shrink-0 border-l border-[var(--border-subtle)] bg-[var(--bg-secondary)] flex flex-col overflow-hidden" style={{ WebkitAppRegion: "no-drag" } as any}>
+    <div className="w-80 flex-shrink-0 border-l border-[var(--border-subtle)] bg-[var(--bg-secondary)] flex flex-col overflow-hidden" style={{ WebkitAppRegion: "no-drag" } as DragRegionStyle}>
       {/* Header with tabs */}
       <div className="flex items-center gap-1 px-2 py-2 border-b border-[var(--border-subtle)]">
         {(["history", "notes", "tasks"] as DrawerTab[]).map((tab) => (
@@ -51,14 +52,13 @@ function HistoryPanel() {
   const [loading, setLoading] = useState(false);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  useEffect(() => { loadHistory(); }, []);
+  const loadHistory = useCallback(() => {
+    invoke("search_history", { query: "", limit: 50 })
+      .then((result) => setHistory(result as HistoryEntry[]))
+      .catch((e) => console.error("Failed to load history:", e));
+  }, []);
 
-  const loadHistory = async () => {
-    try {
-      const result = await invoke("search_history", { query: "", limit: 50 });
-      setHistory(result as HistoryEntry[]);
-    } catch (e) { console.error("Failed to load history:", e); }
-  };
+  useEffect(() => { loadHistory(); }, [loadHistory]);
 
   const search = async (q: string) => {
     if (timerRef.current) clearTimeout(timerRef.current);
@@ -73,7 +73,7 @@ function HistoryPanel() {
   };
 
   const handleNavigate = async (url: string) => {
-    try { await invoke("navigate_tab", { tabId: "active-placeholder", input: url }); } catch {}
+    try { await invoke("navigate_tab", { tabId: "active-placeholder", input: url }); } catch { /* navigation is best-effort */ }
   };
 
   const clearAll = async () => {
@@ -122,11 +122,13 @@ function NotesPanel() {
   const [title, setTitle] = useState("");
   const [content, setContent] = useState("");
 
-  useEffect(() => { loadNotes(); }, []);
+  const loadNotes = useCallback(() => {
+    invoke("list_notes")
+      .then((result) => setNotes(result as NoteEntry[]))
+      .catch(console.error);
+  }, []);
 
-  const loadNotes = async () => {
-    try { setNotes((await invoke("list_notes")) as NoteEntry[]); } catch (e) { console.error(e); }
-  };
+  useEffect(() => { loadNotes(); }, [loadNotes]);
 
   const selectNote = (note: NoteEntry) => { setSelectedId(note.id); setTitle(note.title); setContent(note.content); };
 
@@ -182,11 +184,13 @@ function TasksPanel() {
   const [newTitle, setNewTitle] = useState("");
   const [dueLabel, setDueLabel] = useState("");
 
-  useEffect(() => { loadTasks(); }, []);
+  const loadTasks = useCallback(() => {
+    invoke("list_tasks")
+      .then((result) => setTasks(result as TaskEntry[]))
+      .catch(console.error);
+  }, []);
 
-  const loadTasks = async () => {
-    try { setTasks((await invoke("list_tasks")) as TaskEntry[]); } catch (e) { console.error(e); }
-  };
+  useEffect(() => { loadTasks(); }, [loadTasks]);
 
   const addTask = async () => {
     if (!newTitle.trim()) return;

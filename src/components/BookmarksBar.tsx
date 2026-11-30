@@ -2,6 +2,7 @@ import { Star, X, Globe } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import type { BookmarkEntry } from "../types/store";
 import type { BrowserSnapshot } from "../types/browser";
+import type { DragRegionStyle } from "../types/style";
 
 interface BookmarksBarProps {
   bookmarks: BookmarkEntry[];
@@ -45,7 +46,7 @@ export function BookmarksBar({ bookmarks, snap, onRefresh }: BookmarksBarProps) 
   };
 
   return (
-    <div className="h-8 flex items-center gap-1 px-3 overflow-x-auto bg-[var(--bg-secondary)]/60 border-b border-[var(--border-subtle)] backdrop-blur-sm" style={{ WebkitAppRegion: "no-drag" } as any}>
+    <div className="h-8 flex items-center gap-1 px-3 overflow-x-auto bg-[var(--bg-secondary)]/60 border-b border-[var(--border-subtle)] backdrop-blur-sm" style={{ WebkitAppRegion: "no-drag" } as DragRegionStyle}>
       <div className="flex items-center gap-1 flex-1 overflow-x-auto">
         {bookmarks.map((bm) => (
           <button

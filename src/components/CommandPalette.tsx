@@ -11,6 +11,8 @@ interface CommandPaletteProps {
   onToggleAiSidebar?: () => void;
 }
 
+function getHost(url: string): string { try { return new URL(url).hostname.replace(/^www\./, ""); } catch { return url; } }
+
 type ActionType = "navigate" | "switchTab" | "switchSpace" | "splitView" | "search" | "toggleAiSidebar" | "askAiCurrentPage" | "switchToCanvas" | "switchToBrowser";
 
 interface ActionItem {
@@ -103,9 +105,6 @@ export function CommandPalette({ snap, onRefresh, onClose, onToggleAiSidebar }: 
   })[0];
 
   const filtered = query.trim() === "" ? actions : actions.filter(a => a.label.toLowerCase().includes(query.toLowerCase()) || (a.subtitle && a.subtitle.toLowerCase().includes(query.toLowerCase())));
-
-  function getHost(url: string): string { try { return new URL(url).hostname.replace(/^www\./, ""); } catch { return url; } }
-
 
   const handleAction = async (item: ActionItem) => {
     if (!snap) return;

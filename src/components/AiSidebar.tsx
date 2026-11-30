@@ -3,6 +3,10 @@ import { invoke } from "@tauri-apps/api/core";
 import type { BrowserSnapshot } from "../types/browser";
 import type { AiProviderInfo, UiChatMessage, QuickAction } from "../types/ai";
 import { Sparkles, X, Send, Key, Trash2, Copy, ChevronDown, ChevronUp, Bot, Settings } from "lucide-react";
+import type { DragRegionStyle } from "../types/style";
+
+/** `listen` resolves to a function that removes the registered listener. */
+type UnlistenFn = () => void;
 
 interface AiSidebarProps {
   snap: BrowserSnapshot | null;
@@ -50,7 +54,7 @@ function renderMarkdown(text: string): React.ReactNode[] {
 
   if (inCodeBlock) {
     elements.push(
-      <pre key={idx++} className="bg-[var(--bg-tertiary)] rounded-lg p-3 overflow-x-auto text-sm font-mono border border-[var(--border-subtle)]">
+      <pre key={idx} className="bg-[var(--bg-tertiary)] rounded-lg p-3 overflow-x-auto text-sm font-mono border border-[var(--border-subtle)]">
         <code>{codeContent}</code>
       </pre>
     );
@@ -93,7 +97,7 @@ export function AiSidebar({ snap, onClose }: AiSidebarProps) {
       try {
         const r = await invoke<string[]>("list_provider_models", { providerId: selectedProviderId, baseUrlOverride: baseUrlOverride || null });
         setModels(r as string[]);
-        if ((r as string[]).length > 0 && !selectedModel) setSelectedModel((r as string[])[0]);
+        if ((r as string[]).length > 0) setSelectedModel((prev) => prev || (r as string[])[0]);
       } catch {
         const prov = providers.find((p) => p.id === selectedProviderId);
         setModels(prov ? [prov.default_model] : []);
@@ -107,12 +111,12 @@ export function AiSidebar({ snap, onClose }: AiSidebarProps) {
     let mounted = true;
     const setupListeners = async () => {
       try {
-        const chunkUnlisten = await invoke<any>("listen", { event: "ai-stream-chunk" });
+        const chunkUnlisten = await invoke<UnlistenFn | null>("listen", { event: "ai-stream-chunk" });
         if (!chunkUnlisten || !mounted) return;
 
         // Tauri v2 listen returns an unlisten function.
         // We need to capture the listener callback differently.
-      } catch {}
+      } catch { /* streaming listeners are best-effort; the request itself still runs */ }
     };
     setupListeners();
     return () => { mounted = false; };
@@ -175,14 +179,14 @@ export function AiSidebar({ snap, onClose }: AiSidebarProps) {
     // Listen for stream events.
     const listenForEvents = async () => {
       try {
-        const chunkUnlisten = await invoke<any>("listen", { event: "ai-stream-chunk" });
+        const chunkUnlisten = await invoke<UnlistenFn | null>("listen", { event: "ai-stream-chunk" });
         if (!chunkUnlisten) return;
-        await invoke<any>("listen", { event: "ai-stream-done" });
-        await invoke<any>("listen", { event: "ai-stream-error" });
+        await invoke<UnlistenFn | null>("listen", { event: "ai-stream-done" });
+        await invoke<UnlistenFn | null>("listen", { event: "ai-stream-error" });
 
         // Note: In production, use @tauri-apps/api/event's listen() directly.
         // Here we rely on the Tauri core API which requires a different pattern.
-      } catch {}
+      } catch { /* streaming listeners are best-effort; the request itself still runs */ }
     };
     listenForEvents();
   };
@@ -225,7 +229,7 @@ export function AiSidebar({ snap, onClose }: AiSidebarProps) {
   return (
     <div className="w-96 h-full flex flex-col bg-[var(--bg-secondary)] border-l border-[var(--border-subtle)] overflow-hidden shrink-0">
       {/* Header */}
-      <div className="flex items-center justify-between px-4 py-3 border-b border-[var(--border-subtle)]" style={{ WebkitAppRegion: "no-drag" } as any}>
+      <div className="flex items-center justify-between px-4 py-3 border-b border-[var(--border-subtle)]" style={{ WebkitAppRegion: "no-drag" } as DragRegionStyle}>
         <div className="flex items-center gap-2">
           <Sparkles size={18} className="text-violet-400" />
           <span className="font-semibold text-sm">Parikaram AI</span>
@@ -339,7 +343,7 @@ export function AiSidebar({ snap, onClose }: AiSidebarProps) {
           </button>
         )}
         <div className="flex items-end gap-2">
-          <textarea ref={inputRef} value={inputText} onChange={(e) => setInputText(e.target.value)} onKeyDown={handleKeyDown} placeholder="Ask Parikaram AI..." rows={1} className={`flex-1 bg-[var(--bg-primary)] border border-[var(--border-subtle)] rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-violet-500 resize-none min-h-[40px]`} style={{ maxHeight: "120px" } as any} />
+          <textarea ref={inputRef} value={inputText} onChange={(e) => setInputText(e.target.value)} onKeyDown={handleKeyDown} placeholder="Ask Parikaram AI..." rows={1} className={`flex-1 bg-[var(--bg-primary)] border border-[var(--border-subtle)] rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-violet-500 resize-none min-h-[40px]`} style={{ maxHeight: "120px" }} />
           {isStreaming ? (
             <button onClick={handleStop} title="Stop streaming" className="p-2 bg-red-600/30 hover:bg-red-600/50 rounded-lg transition-colors shrink-0"><X size={16} /></button>
           ) : (

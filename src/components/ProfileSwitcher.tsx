@@ -2,6 +2,7 @@ import { useState, useRef, useEffect } from "react";
 import { ChevronDown, UserPlus } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import type { ProfileRecord } from "../types/store";
+import type { DragRegionStyle } from "../types/style";
 
 interface ProfileSwitcherProps {
   profiles: ProfileRecord[];
@@ -56,7 +57,7 @@ export function ProfileSwitcher({
       <button
         onClick={() => { setIsOpen((p) => !p); onPopoverOpenChange(!isOpen); }}
         className="w-full flex items-center gap-2 px-3 py-2 rounded-lg hover:bg-white/5 transition-colors"
-        style={{ WebkitAppRegion: "no-drag" } as any}
+        style={{ WebkitAppRegion: "no-drag" } as DragRegionStyle}
       >
         <div
           className="w-6 h-6 rounded-full flex-shrink-0 border border-white/10"
@@ -71,7 +72,7 @@ export function ProfileSwitcher({
       {isOpen && (
         <div
           className="absolute bottom-full left-3 mb-2 w-56 bg-[var(--bg-secondary)] border border-[var(--border-subtle)] rounded-xl shadow-xl overflow-hidden z-50"
-          style={{ WebkitAppRegion: "no-drag" } as any}
+          style={{ WebkitAppRegion: "no-drag" } as DragRegionStyle}
         >
           <div className="max-h-48 overflow-y-auto py-1">
             {profiles.map((p) => (

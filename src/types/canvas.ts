@@ -31,7 +31,7 @@ export interface UiCanvasNode extends Omit<CanvasNodeRecord, "kind"> {
   is_linked?: boolean;
 }
 
-export interface UiCanvasEdge extends CanvasEdgeRecord {}
+export type UiCanvasEdge = CanvasEdgeRecord;
 
 // Parallel AI research prompt payload
 export interface ParallelResearchRequest {

@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { BrowserSnapshot } from "../types/browser";
-import type { UiCanvasNode, UiCanvasEdge } from "../types/canvas";
+import type { CanvasNodeKind, UiCanvasNode, UiCanvasEdge } from "../types/canvas";
 import { AI_AGENT_PROMPTS, CANVAS_DEFAULTS } from "../types/canvas";
 import { Plus, Copy, Zap, Minus, Maximize2, Link2, Trash2, Bot, Globe, Table as TableIcon, Code, Sparkles } from "lucide-react";
 
@@ -117,7 +117,8 @@ export function WorkCanvas({ snap, activeSpaceId }: WorkCanvasProps) {
   const dragRef = useRef<{ type: "none" | "node" | "edge-connect" | "pan"; nodeId?: string; startX: number; startY: number; nodeStartX?: number; nodeStartY?: number }>({ type: "none", startX: 0, startY: 0 });
   const [draggingNode, setDraggingNode] = useState<string | null>(null);
   const [connectingFrom, setConnectingFrom] = useState<string | null>(null);
-  const mouseRef = useRef({ x: 0, y: 0 });
+  const [isPanning, setIsPanning] = useState(false);
+  const [cursorPos, setCursorPos] = useState({ x: 0, y: 0 });
 
   // Load canvas data on mount / space change
   useEffect(() => {
@@ -129,11 +130,11 @@ export function WorkCanvas({ snap, activeSpaceId }: WorkCanvasProps) {
 
   // Persist node on drag end
   const persistNode = useCallback(async (node: UiCanvasNode) => {
-    try { await invoke("upsert_canvas_node", { node }); } catch {}
+    try { await invoke("upsert_canvas_node", { node }); } catch { /* persistence is best-effort */ }
   }, []);
 
   const persistEdge = useCallback(async (edge: UiCanvasEdge) => {
-    try { await invoke("upsert_canvas_edge", { edge }); } catch {}
+    try { await invoke("upsert_canvas_edge", { edge }); } catch { /* persistence is best-effort */ }
   }, []);
 
   /* ── Mouse handlers for pan/zoom/drag/connect ─────────────── */
@@ -152,12 +153,13 @@ export function WorkCanvas({ snap, activeSpaceId }: WorkCanvasProps) {
   const handleMouseDown = useCallback((e: React.MouseEvent) => {
     if (e.button === 1 || (e.button === 0 && (e.target as HTMLElement).closest(".canvas-bg"))) {
       dragRef.current = { type: "pan", startX: e.clientX - panX, startY: e.clientY - panY };
+      setIsPanning(true);
       (e.currentTarget as HTMLElement).style.cursor = "grabbing";
     }
   }, [panX, panY]);
 
   const handleMouseMove = useCallback((e: React.MouseEvent) => {
-    mouseRef.current = { x: e.clientX, y: e.clientY };
+    if (connectingFrom) setCursorPos({ x: e.clientX, y: e.clientY });
     if (dragRef.current.type === "pan") {
       setPanX(e.clientX - dragRef.current.startX);
       setPanY(e.clientY - dragRef.current.startY);
@@ -166,20 +168,21 @@ export function WorkCanvas({ snap, activeSpaceId }: WorkCanvasProps) {
       const dy = (e.clientY - dragRef.current.startY) / zoom;
       setNodes(prev => prev.map(n => n.id === draggingNode ? { ...n, x: (dragRef.current.nodeStartX || 0) + dx, y: (dragRef.current.nodeStartY || 0) + dy } : n));
     }
-  }, [zoom, draggingNode]);
+  }, [zoom, draggingNode, connectingFrom]);
 
   const handleMouseUp = useCallback(() => {
     dragRef.current = { type: "none", startX: 0, startY: 0 };
+    setIsPanning(false);
     setDraggingNode(null);
     (document.activeElement as HTMLElement)?.blur();
   }, []);
 
   /* ── Node operations ──────────────────────────────────────── */
 
-  const addNode = useCallback((kind: string) => {
+  const addNode = useCallback((kind: CanvasNodeKind) => {
     const id = `node-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const newNode: UiCanvasNode = {
-      id, profile_id: "default", space_id: spaceId, kind: kind as any,
+      id, profile_id: "default", space_id: spaceId, kind,
       title: `${kind === "web" ? "Web Card" : kind === "ai-card" ? "AI Research Card" : kind === "table" ? "Comparison Table" : "Code Block"} ${nodes.length + 1}`,
       content: kind === "code" ? "// Write your code here" : "",
       url: null, x: (-panX + window.innerWidth / 2 - DEFAULTS.nodeWidth / 2) / zoom + (Math.random() * 60 - 30), y: (-panY + window.innerHeight / 2 - DEFAULTS.nodeHeight / 2) / zoom + (Math.random() * 60 - 30),
@@ -190,7 +193,7 @@ export function WorkCanvas({ snap, activeSpaceId }: WorkCanvasProps) {
   }, [spaceId, nodes.length, panX, panY, zoom, persistNode]);
 
   const deleteNode = useCallback(async (id: string) => {
-    try { await invoke("delete_canvas_node", { spaceId, id }); } catch {}
+    try { await invoke("delete_canvas_node", { spaceId, id }); } catch { /* persistence is best-effort */ }
     setNodes(prev => prev.filter(n => n.id !== id));
     setEdges(prev => prev.filter(e => e.source_id !== id && e.target_id !== id));
   }, [spaceId]);
@@ -223,7 +226,7 @@ export function WorkCanvas({ snap, activeSpaceId }: WorkCanvasProps) {
       setTimeout(async () => {
         const id = `node-ai-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 8)}`;
         const newNode: UiCanvasNode = {
-          id, profile_id: "default", space_id: spaceId, kind: "ai-card" as any,
+          id, profile_id: "default", space_id: spaceId, kind: "ai-card",
           title: prompts[i].role,
           content: JSON.stringify({ provider_id: "lmstudio", model: "", base_url_override: null, messages: [], page_context: goal }),
           url: null, x: baseX + i * (DEFAULTS.nodeWidth + 20), y: baseY + Math.random() * 40,
@@ -292,7 +295,7 @@ export function WorkCanvas({ snap, activeSpaceId }: WorkCanvasProps) {
       </div>
 
       {/* Canvas surface */}
-      <div className="w-full h-full canvas-bg" style={{ cursor: dragRef.current.type === "pan" ? "grabbing" : draggingNode ? "move" : connectingFrom ? "crosshair" : "default" }} onWheel={handleWheel} onMouseDown={handleMouseDown} onMouseMove={handleMouseMove} onMouseUp={handleMouseUp}>
+      <div className="w-full h-full canvas-bg" style={{ cursor: isPanning ? "grabbing" : draggingNode ? "move" : connectingFrom ? "crosshair" : "default" }} onWheel={handleWheel} onMouseDown={handleMouseDown} onMouseMove={handleMouseMove} onMouseUp={handleMouseUp}>
         <div style={{ transform: `translate(${panX}px, ${panY}px) scale(${zoom})`, transformOrigin: "0 0", width: "100%", height: "100%", position: "relative" }}>
 
           {/* Dot grid background */}
@@ -347,8 +350,8 @@ export function WorkCanvas({ snap, activeSpaceId }: WorkCanvasProps) {
           {connectingFrom && (() => {
             const src = nodes.find(n => n.id === connectingFrom);
             if (!src) return null;
-            const mx = (mouseRef.current.x - panX) / zoom;
-            const my = (mouseRef.current.y - panY) / zoom;
+            const mx = (cursorPos.x - panX) / zoom;
+            const my = (cursorPos.y - panY) / zoom;
             return <svg className="absolute inset-0 pointer-events-none" style={{ width: "100%", height: "100%" }}><path d={bezierPath(src.x + src.width / 2, src.y + src.height, mx, my)} stroke="rgba(99,102,241,0.7)" strokeWidth="2" fill="none" strokeDasharray="6 3" /></svg>;
           })()}
 

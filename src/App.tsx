@@ -2,6 +2,7 @@ import { useEffect, useState, useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { BrowserSnapshot, AppInfo } from "./types/browser";
 import type { ProfileRecord, BookmarkEntry, NoteEntry, TaskEntry, DrawerTab, ShieldStatus } from "./types/store";
+import type { DragRegionStyle } from "./types/style";
 import { Sidebar } from "./components/Sidebar";
 import { TopBar } from "./components/TopBar";
 import { CommandPalette } from "./components/CommandPalette";
@@ -31,7 +32,7 @@ function makeDefaultSnapshot(): BrowserSnapshot {
 
 function App() {
   const [snap, setSnap] = useState<BrowserSnapshot>(makeDefaultSnapshot);
-  const [_appInfo, setAppInfo] = useState<AppInfo | null>(null);
+  const [, setAppInfo] = useState<AppInfo | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
@@ -42,8 +43,8 @@ function App() {
   const [_profiles, setProfiles] = useState<ProfileRecord[]>([]);
   const [_activeProfileId, setActiveProfileId] = useState("default");
   const [bookmarks, setBookmarks] = useState<BookmarkEntry[]>([]);
-  const [_notes, setNotes] = useState<NoteEntry[]>([]);
-  const [_tasks, setTasks] = useState<TaskEntry[]>([]);
+  const [, setNotes] = useState<NoteEntry[]>([]);
+  const [, setTasks] = useState<TaskEntry[]>([]);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerTab, setDrawerTab] = useState<DrawerTab>("history");
 
@@ -76,33 +77,51 @@ function App() {
     } catch (e) { console.error("Failed to refresh store:", e); }
   }, []);
 
-  const fetchShieldStatus = useCallback(async () => {
+  const fetchShieldStatus = useCallback(() => {
     if (!snap.active_tab_id) return;
-    try {
-      const data = await invoke("get_shield_status", { activeUrl: snap.tabs.find(t => t.id === snap.active_tab_id)?.url, activeTabId: snap.active_tab_id });
-      setShieldStatus(data as ShieldStatus);
-    } catch (e) { console.error("Failed to fetch shield status:", e); }
+    invoke("get_shield_status", { activeUrl: snap.tabs.find(t => t.id === snap.active_tab_id)?.url, activeTabId: snap.active_tab_id })
+      .then((data) => setShieldStatus(data as ShieldStatus))
+      .catch((e) => console.error("Failed to fetch shield status:", e));
   }, [snap]);
+
+  const toggleSplitView = useCallback(async () => {
+    if (!snap) return;
+    if (snap.split_tab_id) {
+      await invoke("set_split_tabs", { secondaryTabId: null }).then(refreshTabs).catch(console.error);
+    } else {
+      const tabs = snap.tabs.filter((t) => t.space_id === snap.active_space_id && !t.pinned);
+      const currentIndex = tabs.findIndex((t) => t.id === snap.active_tab_id);
+      const nextTabId = tabs[(currentIndex + 1) % tabs.length]?.id || null;
+      await invoke("set_split_tabs", { secondaryTabId: nextTabId }).then(refreshTabs).catch(console.error);
+    }
+  }, [snap, refreshTabs]);
 
   // Initialize all data in parallel; errors don't block UI from rendering.
   // The DEFAULT_SNAPSHOT ensures the UI is immediately interactive on frame 1.
   useEffect(() => {
-    Promise.allSettled([
-      refreshTabs(),
-      invoke("get_app_info").then((info) => setAppInfo(info as AppInfo)).catch(console.error),
-      refreshStore(),
-    ]).then((results) => {
+    const initialize = async () => {
+      const results = await Promise.allSettled([
+        refreshTabs(),
+        invoke("get_app_info").then((info) => setAppInfo(info as AppInfo)).catch(console.error),
+        refreshStore(),
+      ]);
       const rejected = results.filter((r): r is PromiseRejectedResult => r.status === "rejected");
       if (rejected.length > 0) {
         setError(rejected.map((r) => String(r.reason)).join("; ") || "Some initial data failed to load");
       }
-    });
-    fetchShieldStatus();
+    };
+    void initialize();
+    void fetchShieldStatus();
   }, [refreshTabs, refreshStore, fetchShieldStatus]);
 
   // Hide native child WebViews when in Work Canvas mode or command palette open
   const setOverlayHidden = useCallback((hidden: boolean) => {
     invoke("set_overlay_hidden", { hidden }).catch(console.error);
+  }, []);
+
+  // Stable handler so TopBar's shield-popover effect does not re-run every render.
+  const handleShieldPopoverToggle = useCallback((open: boolean) => {
+    invoke("set_overlay_hidden", { hidden: open }).catch(console.error);
   }, []);
 
   useEffect(() => {
@@ -120,7 +139,7 @@ function App() {
         invoke("create_tab", { url: null, pinned: false }).then(refreshTabs).catch(console.error);
       } else if (isCtrlOrCmd && e.key === "w") {
         e.preventDefault();
-        snap.active_tab_id && invoke("close_tab", { tabId: snap.active_tab_id }).then(refreshTabs).catch(console.error);
+        if (snap.active_tab_id) invoke("close_tab", { tabId: snap.active_tab_id }).then(refreshTabs).catch(console.error);
       } else if (isCtrlOrCmd && e.key === "l") {
         e.preventDefault();
         const input = document.querySelector<HTMLInputElement>('input[placeholder*="Search"]');
@@ -152,25 +171,13 @@ function App() {
 
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, [snap, commandPaletteOpen, drawerOpen, aiSidebarOpen, workMode, refreshTabs]);
-
-  const toggleSplitView = async () => {
-    if (!snap) return;
-    if (snap.split_tab_id) {
-      await invoke("set_split_tabs", { secondaryTabId: null }).then(refreshTabs).catch(console.error);
-    } else {
-      const tabs = snap.tabs.filter((t) => t.space_id === snap.active_space_id && !t.pinned);
-      const currentIndex = tabs.findIndex((t) => t.id === snap.active_tab_id);
-      const nextTabId = tabs[(currentIndex + 1) % tabs.length]?.id || null;
-      await invoke("set_split_tabs", { secondaryTabId: nextTabId }).then(refreshTabs).catch(console.error);
-    }
-  };
+  }, [snap, commandPaletteOpen, drawerOpen, aiSidebarOpen, workMode, refreshTabs, toggleSplitView]);
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#090b10] select-none text-zinc-200">
       {/* Error banner */}
       {error && (
-        <div className="z-50 border-b border-red-500/20 bg-red-500/[0.06] px-3 py-1.5 text-[11px] text-red-400" style={{ WebkitAppRegion: "no-drag" } as any}>
+        <div className="z-50 border-b border-red-500/20 bg-red-500/[0.06] px-3 py-1.5 text-[11px] text-red-400" style={{ WebkitAppRegion: "no-drag" } as DragRegionStyle}>
           <span className="mr-1">⚠</span>{error}
         </div>
       )}
@@ -183,7 +190,7 @@ function App() {
         onOpenCommandPalette={() => setCommandPaletteOpen(true)}
         onToggleAiSidebar={() => setAiSidebarOpen((p) => !p)}
         shieldStatus={shieldStatus}
-        onShieldPopoverToggle={(open) => { if (open) invoke("set_overlay_hidden", { hidden: true }).catch(console.error); else invoke("set_overlay_hidden", { hidden: false }).catch(console.error); }}
+        onShieldPopoverToggle={handleShieldPopoverToggle}
         workMode={workMode}
         onToggleWorkMode={() => setWorkMode((p) => !p)}
       />

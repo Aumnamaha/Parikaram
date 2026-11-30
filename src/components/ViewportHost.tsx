@@ -19,12 +19,8 @@ const QUICK_LINKS = [
 
 export function ViewportHost({ snap, onRefresh }: ViewportHostProps) {
   const containerRef = useRef<HTMLDivElement>(null);
-  const [isTauri, setIsTauri] = useState(false);
+  const [isTauri] = useState(() => !!window.__TAURI_INTERNALS__);
   const debounceTimer = useRef<number | null>(null);
-
-  useEffect(() => {
-    setIsTauri(!!window.__TAURI_INTERNALS__);
-  }, []);
 
   useEffect(() => {
     if (!containerRef.current) return;

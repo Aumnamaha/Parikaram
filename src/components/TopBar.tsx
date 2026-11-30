@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { ArrowLeft, ArrowRight, RotateCw, Search, SplitSquareHorizontal, Command, ShieldCheck, ShieldOff, Bot, Layers, Grid3X3 } from "lucide-react";
 import type { BrowserSnapshot } from "../types/browser";
 import type { ShieldStatus, BlockedEvent } from "../types/store";
+import type { DragRegionStyle } from "../types/style";
 
 interface TopBarProps {
   snap: BrowserSnapshot | null;
@@ -21,29 +22,26 @@ function getHost(url: string): string {
 }
 
 export function TopBar({ snap, onRefresh, onToggleSplit, onOpenCommandPalette, onToggleAiSidebar, shieldStatus, onShieldPopoverToggle, workMode, onToggleWorkMode }: TopBarProps) {
-  const [omniboxValue, setOmniboxValue] = useState("");
+  const [omniboxDraft, setOmniboxDraft] = useState<string | null>(null);
   const omniboxRef = useRef<HTMLInputElement>(null);
   const [shieldOpen, setShieldOpen] = useState(false);
 
-  // Update shield status from parent
+  // Let the parent hide native webviews whenever the shield popover opens or closes.
   useEffect(() => {
-    if (shieldStatus) onShieldPopoverToggle(shieldOpen && shieldOpen);
-  }, [shieldStatus]);
+    if (shieldStatus) onShieldPopoverToggle(shieldOpen);
+  }, [shieldStatus, shieldOpen, onShieldPopoverToggle]);
 
   const activeTab = snap?.tabs.find((t) => t.id === snap?.active_tab_id) ?? null;
   const activeUrl = activeTab?.url ?? "";
   const activeDomain = getHost(activeUrl);
 
-  // Keep omnibox in sync with active tab URL
-  useEffect(() => {
-    if (activeTab && activeTab.url !== omniboxValue) {
-      setOmniboxValue(activeTab.url);
-    }
-  }, [activeTab?.url]);
+  // Show whatever the user is typing; otherwise follow the active tab's URL.
+  const omniboxValue = omniboxDraft ?? activeUrl;
 
   const handleNavigate = async (input: string) => {
     if (!snap || !snap.active_tab_id) return;
     await invoke("navigate_tab", { tabId: snap.active_tab_id, input }).then(onRefresh).catch(console.error);
+    setOmniboxDraft(null);
   };
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -86,7 +84,7 @@ export function TopBar({ snap, onRefresh, onToggleSplit, onOpenCommandPalette, o
   return (
     <div className="h-11 flex shrink-0 items-center gap-1.5 bg-[#0b0d13]/95 border-b border-white/[0.06] px-2 backdrop-blur-sm">
       {/* Navigation controls — compact pill buttons */}
-      <div className="flex items-center gap-0.5" style={{ WebkitAppRegion: "no-drag" } as any}>
+      <div className="flex items-center gap-0.5" style={{ WebkitAppRegion: "no-drag" } as DragRegionStyle}>
         <button onClick={() => hasActiveTab && invoke("go_back_tab", { tabId: snap!.active_tab_id! }).then(onRefresh).catch(console.error)} disabled={!isReady} className="flex h-7 w-7 items-center justify-center rounded-md hover:bg-white/[0.06] transition-colors disabled:opacity-25">
           <ArrowLeft size={14} />
         </button>
@@ -99,10 +97,10 @@ export function TopBar({ snap, onRefresh, onToggleSplit, onOpenCommandPalette, o
       </div>
 
       {/* Omnibox — centered pill with proper icon padding (pl-9 prevents overlap) */}
-      <form onSubmit={handleSubmit} className="flex-1" style={{ WebkitAppRegion: "no-drag" } as any}>
+      <form onSubmit={handleSubmit} className="flex-1" style={{ WebkitAppRegion: "no-drag" } as DragRegionStyle}>
         <div className="relative flex items-center rounded-lg bg-white/[0.04] border border-white/[0.08] focus-within:border-indigo-500/60 transition-all">
           <Search size={14} className="pointer-events-none absolute left-3 text-zinc-500" />
-          <input ref={omniboxRef} type="text" value={omniboxValue} onChange={(e) => setOmniboxValue(e.target.value)} onBlur={() => handleNavigate(omniboxValue.trim())} onKeyDown={(e) => { if (e.key === "Enter") handleNavigate((e.target as HTMLInputElement).value); }} className="w-full bg-transparent py-1.5 pl-9 pr-24 text-[13px] outline-none placeholder:text-zinc-600" placeholder={isReady ? "Search or enter URL" : "Parikaram"} />
+          <input ref={omniboxRef} type="text" value={omniboxValue} onChange={(e) => setOmniboxDraft(e.target.value)} onBlur={() => handleNavigate(omniboxValue.trim())} onKeyDown={(e) => { if (e.key === "Enter") handleNavigate((e.target as HTMLInputElement).value); }} className="w-full bg-transparent py-1.5 pl-9 pr-24 text-[13px] outline-none placeholder:text-zinc-600" placeholder={isReady ? "Search or enter URL" : "Parikaram"} />
           {/* Domain security pill */}
           {activeTab && isReady && (
             <span className="absolute right-3 flex items-center gap-1 text-[10px] text-zinc-500">
@@ -122,7 +120,7 @@ export function TopBar({ snap, onRefresh, onToggleSplit, onOpenCommandPalette, o
       </form>
 
       {/* Shields badge — green/amber pill */}
-      <div className="relative" style={{ WebkitAppRegion: "no-drag" } as any}>
+      <div className="relative" style={{ WebkitAppRegion: "no-drag" } as DragRegionStyle}>
         <button
           onClick={() => { setShieldOpen((p) => !p); onShieldPopoverToggle(!shieldOpen); }}
           title={showShield ? `Shields Up (${totalBlocked} blocked)` : "Shields Paused"}
@@ -184,25 +182,25 @@ export function TopBar({ snap, onRefresh, onToggleSplit, onOpenCommandPalette, o
       </div>
 
       {/* Split view toggle */}
-      <button onClick={onToggleSplit} className={`flex h-7 w-7 items-center justify-center rounded-md hover:bg-white/[0.06] transition-colors ${snap?.split_tab_id ? "text-indigo-400" : ""}`} title="Toggle split view (Ctrl+\)" style={{ WebkitAppRegion: "no-drag" } as any}>
+      <button onClick={onToggleSplit} className={`flex h-7 w-7 items-center justify-center rounded-md hover:bg-white/[0.06] transition-colors ${snap?.split_tab_id ? "text-indigo-400" : ""}`} title="Toggle split view (Ctrl+\)" style={{ WebkitAppRegion: "no-drag" } as DragRegionStyle}>
         <SplitSquareHorizontal size={14} />
       </button>
 
       {/* AI Assistant toggle */}
       {onToggleAiSidebar && (
-        <button onClick={onToggleAiSidebar} className="flex h-7 w-7 items-center justify-center rounded-md text-violet-400 hover:bg-white/[0.06] transition-colors" title="AI Assistant (Ctrl+E)" style={{ WebkitAppRegion: "no-drag" } as any}>
+        <button onClick={onToggleAiSidebar} className="flex h-7 w-7 items-center justify-center rounded-md text-violet-400 hover:bg-white/[0.06] transition-colors" title="AI Assistant (Ctrl+E)" style={{ WebkitAppRegion: "no-drag" } as DragRegionStyle}>
           <Bot size={14} />
         </button>
       )}
 
       {/* Command palette trigger */}
-      <button onClick={onOpenCommandPalette} className="flex h-7 w-7 items-center justify-center rounded-md text-zinc-500 hover:bg-white/[0.06] transition-colors" title="Command Palette (Ctrl+Shift+Space)" style={{ WebkitAppRegion: "no-drag" } as any}>
+      <button onClick={onOpenCommandPalette} className="flex h-7 w-7 items-center justify-center rounded-md text-zinc-500 hover:bg-white/[0.06] transition-colors" title="Command Palette (Ctrl+Shift+Space)" style={{ WebkitAppRegion: "no-drag" } as DragRegionStyle}>
         <Command size={14} />
       </button>
 
       {/* Work Canvas mode toggle — segmented pill */}
       {onToggleWorkMode && (
-        <div className="flex overflow-hidden rounded-md border border-white/[0.06]" style={{ WebkitAppRegion: "no-drag" } as any}>
+        <div className="flex overflow-hidden rounded-md border border-white/[0.06]" style={{ WebkitAppRegion: "no-drag" } as DragRegionStyle}>
           <button onClick={() => workMode && onToggleWorkMode()} className={`px-2 py-1 text-[9px] transition-colors ${!workMode ? "bg-indigo-500/15 text-indigo-400 font-medium" : "text-zinc-600 hover:bg-white/[0.04]"}`} title="Browser Mode">
             <Layers size={12} />
           </button>
