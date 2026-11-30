@@ -58,20 +58,22 @@ repos:
         always_run: true
         verbose: true
 
-      # Frontend build (runs on git push)
+      # Frontend build (runs on git push when frontend inputs change)
       - id: npm-build
         name: npm run build (frontend)
         entry: npm run build
         language: system
         pass_filenames: false
+        files: ^(src/|package\.json$|package-lock\.json$|tsconfig\.json$|vite\.config\.ts$|index\.html$)
         stages: [pre-push]
         verbose: true
 
-      # Rust & Frontend tests (runs on git push)
+      # Rust tests (run on git push when Rust inputs change)
       - id: rust-test
         name: cargo test (src-tauri)
         entry: cargo test --manifest-path src-tauri/Cargo.toml -- --test-threads=1
         language: system
         pass_filenames: false
+        files: ^src-tauri/(src/|tests/|Cargo\.toml$|Cargo\.lock$|build\.rs$)
         stages: [pre-push]
         verbose: true
