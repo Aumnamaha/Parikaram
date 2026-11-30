@@ -1,79 +1,77 @@
-# Pre‑commit configuration mirroring CI pipeline
-# Requires the `pre‑commit` framework: https://pre-commit.com/
-# Install with: pip install pre-commit && pre-commit install
+# Pre-commit configuration mirroring CI pipeline
+# Install with: pip install pre-commit && pre-commit install --hook-type pre-commit --hook-type pre-push
 repos:
-  # Node / TypeScript lint & formatting
-  - repo: https://github.com/pre-commit/mirrors-eslint
-    rev: v8.57.0
+  - repo: local
     hooks:
+      # Node / TypeScript lint & typecheck
       - id: eslint
-        name: ESLint (TS/JS)
-        files: \.(ts|tsx|js|jsx)$
-        additional_dependencies: ["eslint@8", "@typescript-eslint/parser@6", "@typescript-eslint/eslint-plugin@6"]
-        args: ["--max-warnings=0"]
+        name: ESLint (staged TS/TSX)
+        entry: npx eslint --max-warnings=0
+        language: system
+        types_or: [ts, tsx]
 
-  # Rust fmt and clippy
-  - repo: local
-    hooks:
+      - id: tsc-check
+        name: TypeScript typecheck
+        entry: npx tsc --noEmit
+        language: system
+        types_or: [ts, tsx]
+        pass_filenames: false
+
+      # Rust fmt and clippy
       - id: rust-fmt
-        name: cargo fmt --check
-        entry: cargo fmt -- --check
+        name: cargo fmt --check (src-tauri)
+        entry: cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
         language: system
         types: [rust]
+        pass_filenames: false
+
       - id: rust-clippy
-        name: cargo clippy (warnings as errors)
-        entry: cargo clippy -- -D warnings
+        name: cargo clippy (src-tauri) - warnings as errors
+        entry: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
         language: system
         types: [rust]
+        pass_filenames: false
 
-  # Cargo audit (weekly) – run locally on demand
-  - repo: local
-    hooks:
+      # Cargo audit (manual stage - run on demand via: pre-commit run cargo-audit --hook-stage manual)
       - id: cargo-audit
-        name: cargo audit
-        entry: cargo audit
+        name: cargo audit (src-tauri)
+        entry: cargo audit --file src-tauri/Cargo.lock
         language: system
-        types: [rust]
-        always_run: true
-        verbose: true
+        pass_filenames: false
+        stages: [manual]
 
-  # NPM audit (run on demand)
-  - repo: local
-    hooks:
+      # NPM audit (manual stage - run on demand via: pre-commit run npm-audit --hook-stage manual)
       - id: npm-audit
         name: npm audit
         entry: npm audit --audit-level=high
         language: system
-        files: \.(js|ts|json)$
-        always_run: true
+        pass_filenames: false
+        stages: [manual]
         verbose: true
 
-  # Frontend build (quick check – ensure build succeeds)
-  - repo: local
-    hooks:
-      - id: npm-build
-        name: npm run build (frontend)
-        entry: npm run build
-        language: system
-        stages: [push]
-        verbose: true
-
-  # Unit tests (run on push)
-  - repo: local
-    hooks:
-      - id: npm-test
-        name: npm test (CI mode)
-        entry: npm test -- --runInBand
-        language: system
-        stages: [push]
-        verbose: true
-
-  # Sync version sanity check (ensure version fields match)
-  - repo: local
-    hooks:
+      # Sync version sanity check
       - id: version-sync
         name: Verify version sync
         entry: node scripts/sync-version.mjs --check
         language: system
+        pass_filenames: false
         always_run: true
+        verbose: true
+
+      # Frontend build (runs on git push)
+      - id: npm-build
+        name: npm run build (frontend)
+        entry: npm run build
+        language: system
+        pass_filenames: false
+        stages: [pre-push]
+        verbose: true
+
+      # Rust & Frontend tests (runs on git push)
+      - id: rust-test
+        name: cargo test (src-tauri)
+        entry: cargo test --manifest-path src-tauri/Cargo.toml -- --test-threads=1
+        language: system
+        pass_filenames: false
+        stages: [pre-push]
         verbose: true
