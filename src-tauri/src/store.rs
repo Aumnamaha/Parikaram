@@ -457,7 +457,7 @@ pub async fn search_history(
 ) -> Result<Vec<HistoryEntry>, String> {
     let inner = state.0.lock().map_err(|e| e.to_string())?;
     let profile_id = inner.active_profile_id.clone();
-    let lmt = limit.unwrap_or(50);
+    let lmt = limit.unwrap_or(50) as i64;
 
     let mut results = Vec::new();
 
