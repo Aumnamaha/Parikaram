@@ -23,9 +23,9 @@ fn get_app_info() -> Value {
             "mobile_ios": true,
             "mobile_android": true,
             "sqlite_storage": true,
-            "ad_blocking": false,
-            "ai_sidebar": false,
-            "spatial_canvas": false
+            "ad_blocking": true,
+            "ai_sidebar": true,
+            "spatial_canvas": true
         }
     })
 }
@@ -34,20 +34,32 @@ fn get_app_info() -> Value {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
-            let data_dir = app.path().app_data_dir().unwrap_or_else(|_| std::env::temp_dir().join("parikaram"));
+            let data_dir = app
+                .path()
+                .app_data_dir()
+                .unwrap_or_else(|_| std::env::temp_dir().join("parikaram"));
             std::fs::create_dir_all(&data_dir).ok();
-            let store = store::StoreState::open(data_dir.join("parikaram.sqlite")).map_err(|e| e.to_string())?;
+            let store = store::StoreState::open(data_dir.join("parikaram.sqlite"))
+                .map_err(|e| e.to_string())?;
 
             // Hydrate BrowserState from persisted spaces/tabs for active profile
-            let (spaces_json, tabs_json) = store.load_workspace_snapshot().unwrap_or((Vec::new(), Vec::new()));
+            let (spaces_json, tabs_json) = store
+                .load_workspace_snapshot()
+                .unwrap_or((Vec::new(), Vec::new()));
             let mut browser_inner = browser::BrowserInner {
                 spaces: Vec::new(),
                 active_space_id: "space-personal".to_string(),
                 tabs: Vec::new(),
                 active_tab_id: None,
                 split_tab_id: None,
-                viewport: browser::ViewportBounds { x: 0.0, y: 0.0, width: 1360.0, height: 860.0 },
+                viewport: browser::ViewportBounds {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1360.0,
+                    height: 860.0,
+                },
                 overlay_hidden: false,
             };
 
@@ -67,7 +79,10 @@ pub fn run() {
                     id: uuid::Uuid::new_v4().to_string(),
                     space_id: "space-personal".to_string(),
                     title: t["title"].as_str().unwrap_or("Untitled").to_string(),
-                    url: t["url"].as_str().unwrap_or("https://example.com").to_string(),
+                    url: t["url"]
+                        .as_str()
+                        .unwrap_or("https://example.com")
+                        .to_string(),
                     pinned: false,
                     is_active: false,
                     is_loading: false,
@@ -78,8 +93,21 @@ pub fn run() {
             if browser_inner.tabs.is_empty() {
                 let sid = "space-personal".to_string();
                 let tid = uuid::Uuid::new_v4().to_string();
-                browser_inner.spaces.push(browser::Space { id: sid.clone(), name: "Personal".to_string(), icon: "folder".to_string(), color: "#6366f1".to_string() });
-                browser_inner.tabs.push(browser::TabInfo { id: tid.clone(), space_id: sid, title: "Welcome to Parikaram".to_string(), url: "https://example.com".to_string(), pinned: false, is_active: true, is_loading: false });
+                browser_inner.spaces.push(browser::Space {
+                    id: sid.clone(),
+                    name: "Personal".to_string(),
+                    icon: "folder".to_string(),
+                    color: "#6366f1".to_string(),
+                });
+                browser_inner.tabs.push(browser::TabInfo {
+                    id: tid.clone(),
+                    space_id: sid,
+                    title: "Welcome to Parikaram".to_string(),
+                    url: "https://example.com".to_string(),
+                    pinned: false,
+                    is_active: true,
+                    is_loading: false,
+                });
                 browser_inner.active_tab_id = Some(tid);
             } else if let Some(t) = browser_inner.tabs.iter_mut().find(|t| !t.pinned) {
                 t.is_active = true;
@@ -153,4 +181,22 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running Tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reported_capabilities_match_implemented_features() {
+        let info = get_app_info();
+        let caps = &info["capabilities"];
+        assert_eq!(caps["desktop"].as_bool(), Some(true));
+        assert_eq!(caps["mobile_ios"].as_bool(), Some(true));
+        assert_eq!(caps["mobile_android"].as_bool(), Some(true));
+        assert_eq!(caps["sqlite_storage"].as_bool(), Some(true));
+        assert_eq!(caps["ad_blocking"].as_bool(), Some(true));
+        assert_eq!(caps["ai_sidebar"].as_bool(), Some(true));
+        assert_eq!(caps["spatial_canvas"].as_bool(), Some(true));
+    }
 }

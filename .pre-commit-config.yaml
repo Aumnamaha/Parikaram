@@ -1,0 +1,79 @@
+# Pre‑commit configuration mirroring CI pipeline
+# Requires the `pre‑commit` framework: https://pre-commit.com/
+# Install with: pip install pre-commit && pre-commit install
+repos:
+  # Node / TypeScript lint & formatting
+  - repo: https://github.com/pre-commit/mirrors-eslint
+    rev: v8.57.0
+    hooks:
+      - id: eslint
+        name: ESLint (TS/JS)
+        files: \.(ts|tsx|js|jsx)$
+        additional_dependencies: ["eslint@8", "@typescript-eslint/parser@6", "@typescript-eslint/eslint-plugin@6"]
+        args: ["--max-warnings=0"]
+
+  # Rust fmt and clippy
+  - repo: local
+    hooks:
+      - id: rust-fmt
+        name: cargo fmt --check
+        entry: cargo fmt -- --check
+        language: system
+        types: [rust]
+      - id: rust-clippy
+        name: cargo clippy (warnings as errors)
+        entry: cargo clippy -- -D warnings
+        language: system
+        types: [rust]
+
+  # Cargo audit (weekly) – run locally on demand
+  - repo: local
+    hooks:
+      - id: cargo-audit
+        name: cargo audit
+        entry: cargo audit
+        language: system
+        types: [rust]
+        always_run: true
+        verbose: true
+
+  # NPM audit (run on demand)
+  - repo: local
+    hooks:
+      - id: npm-audit
+        name: npm audit
+        entry: npm audit --audit-level=high
+        language: system
+        files: \.(js|ts|json)$
+        always_run: true
+        verbose: true
+
+  # Frontend build (quick check – ensure build succeeds)
+  - repo: local
+    hooks:
+      - id: npm-build
+        name: npm run build (frontend)
+        entry: npm run build
+        language: system
+        stages: [push]
+        verbose: true
+
+  # Unit tests (run on push)
+  - repo: local
+    hooks:
+      - id: npm-test
+        name: npm test (CI mode)
+        entry: npm test -- --runInBand
+        language: system
+        stages: [push]
+        verbose: true
+
+  # Sync version sanity check (ensure version fields match)
+  - repo: local
+    hooks:
+      - id: version-sync
+        name: Verify version sync
+        entry: node scripts/sync-version.mjs --check
+        language: system
+        always_run: true
+        verbose: true

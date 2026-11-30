@@ -169,37 +169,53 @@ impl AdblockInner {
             let escaped = regex::escape(domain);
             let re_str = format!(r"(?:^|://|\.){}(?:\.|$|[/:?#&])", escaped);
             if let Ok(r) = regex::Regex::new(&re_str) {
-                return Some(FilterPattern { kind: PatternKind::HostExact(domain.to_string()), regex: r });
+                return Some(FilterPattern {
+                    kind: PatternKind::HostExact(domain.to_string()),
+                    regex: r,
+                });
             }
-        } else if rule.starts_with("||") {
+        } else if let Some(domain) = rule.strip_prefix("||") {
             // Host-based without ^: ||domain.com
-            let domain = &rule[2..];
             let escaped = regex::escape(domain);
             let re_str = format!(r"(?:^|://|\.){}(?:\.|$|[/:?#&])", escaped);
             if let Ok(r) = regex::Regex::new(&re_str) {
-                return Some(FilterPattern { kind: PatternKind::HostExact(domain.to_string()), regex: r });
+                return Some(FilterPattern {
+                    kind: PatternKind::HostExact(domain.to_string()),
+                    regex: r,
+                });
             }
-        } else if rule.starts_with("*.") {
+        } else if let Some(rest) = rule.strip_prefix("*.") {
             // Wildcard pattern: *.domain/*
-            let rest = &rule[2..];
             if let Some(slash_pos) = rest.find('/') {
                 let domain_part = &rest[..slash_pos];
                 let path_pattern = &rest[slash_pos + 1..];
                 let escaped_domain = regex::escape(domain_part);
                 let escaped_path = regex::escape(path_pattern);
-                let re_str = format!(r"(?:^|://|\.){}{}(?:\.|$|[/:?#&])", escaped_domain, escaped_path);
+                let re_str = format!(
+                    r"(?:^|://|\.){}{}(?:\.|$|[/:?#&])",
+                    escaped_domain, escaped_path
+                );
                 if let Ok(r) = regex::Regex::new(&re_str) {
-                    return Some(FilterPattern { kind: PatternKind::Wildcard(domain_part.to_string(), path_pattern.to_string()), regex: r });
+                    return Some(FilterPattern {
+                        kind: PatternKind::Wildcard(
+                            domain_part.to_string(),
+                            path_pattern.to_string(),
+                        ),
+                        regex: r,
+                    });
                 }
             }
         } else if rule.starts_with('/') || rule.starts_with('.') {
             // Generic URL filter: /pagead/ or .adsbygoogle
-            let pattern = rule.trim_start_matches(|c| c == '.' || c == '/');
+            let pattern = rule.trim_start_matches(['.', '/']);
             if !pattern.is_empty() {
                 let escaped = regex::escape(pattern);
-                let re_str = format!(r"{}", escaped);
+                let re_str = escaped.to_string();
                 if let Ok(r) = regex::Regex::new(&re_str) {
-                    return Some(FilterPattern { kind: PatternKind::GenericUrl(pattern.to_string()), regex: r });
+                    return Some(FilterPattern {
+                        kind: PatternKind::GenericUrl(pattern.to_string()),
+                        regex: r,
+                    });
                 }
             }
         }
@@ -207,7 +223,13 @@ impl AdblockInner {
     }
 
     /// Check whether a URL should be blocked. Returns `true` if blocked.
-    pub fn check_url(&mut self, url: &str, source_url: &str, _request_type: &str, tab_id: Option<&str>) -> bool {
+    pub fn check_url(
+        &mut self,
+        url: &str,
+        source_url: &str,
+        _request_type: &str,
+        tab_id: Option<&str>,
+    ) -> bool {
         // If global shield is off, allow everything
         if !self.enabled {
             return false;
@@ -252,10 +274,17 @@ impl AdblockInner {
         }
     }
 
-    fn get_shield_status(&self, active_url: Option<&str>, active_tab_id: Option<&str>) -> ShieldStatus {
+    fn get_shield_status(
+        &self,
+        active_url: Option<&str>,
+        active_tab_id: Option<&str>,
+    ) -> ShieldStatus {
         let active_domain = active_url.map(extract_host).unwrap_or_default();
         let active_domain_enabled = !self.disabled_domains.contains(&active_domain);
-        let tab_blocked = active_tab_id.and_then(|t| self.blocked_by_tab.get(t)).copied().unwrap_or(0);
+        let tab_blocked = active_tab_id
+            .and_then(|t| self.blocked_by_tab.get(t))
+            .copied()
+            .unwrap_or(0);
 
         ShieldStatus {
             enabled: self.enabled,
@@ -280,7 +309,11 @@ impl AdblockInner {
             .iter()
             .filter(|r| r.starts_with("||"))
             .map(|r| {
-                let domain = if r.ends_with('^') { &r[2..r.len()-1] } else { &r[2..] };
+                let domain = if r.ends_with('^') {
+                    &r[2..r.len() - 1]
+                } else {
+                    &r[2..]
+                };
                 format!("'{}'", domain.trim_start_matches('.'))
             })
             .collect();
@@ -303,9 +336,9 @@ impl AdblockInner {
         if !trimmed.is_empty() && !self.custom_rules.contains(&trimmed) {
             // Recompile all rules including custom ones
             // Collect current custom rules (excluding the new one)
-            let existing_custom: Vec<String> = self.custom_rules.iter().cloned().collect();
+            let existing_custom: Vec<String> = self.custom_rules.to_vec();
             self.custom_rules.push(trimmed.clone());
-            let mut all_rules: Vec<&str> = DEFAULT_FILTER_RULES.iter().copied().collect();
+            let mut all_rules: Vec<&str> = DEFAULT_FILTER_RULES.to_vec();
             for r in &existing_custom {
                 all_rules.push(r.as_str());
             }
@@ -335,7 +368,9 @@ impl AdblockInner {
 }
 
 impl Default for AdblockInner {
-    fn default() -> Self { Self::new() }
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Thread-safe state wrapper for Tauri.
@@ -349,7 +384,8 @@ pub fn extract_host(raw_url: &str) -> String {
         url.host_str().unwrap_or("").to_string()
     } else {
         // Fallback: try to grab host-like substring
-        raw_url.trim_start_matches(|c: char| c.is_whitespace())
+        raw_url
+            .trim_start_matches(|c: char| c.is_whitespace())
             .trim_start_matches("http://")
             .trim_start_matches("https://")
             .split(['/', '?', '#'])
@@ -426,47 +462,100 @@ mod tests {
     #[test]
     fn test_blocks_known_ad_and_tracker_urls() {
         let mut state = AdblockInner::new();
-        assert!(state.check_url("https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js", "https://example.com", "", None));
-        assert!(state.check_url("https://www.google-analytics.com/analytics.js", "https://example.com", "", None));
+        assert!(state.check_url(
+            "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js",
+            "https://example.com",
+            "",
+            None
+        ));
+        assert!(state.check_url(
+            "https://www.google-analytics.com/analytics.js",
+            "https://example.com",
+            "",
+            None
+        ));
     }
 
     #[test]
     fn test_allows_normal_content_urls() {
         let mut state = AdblockInner::new();
-        assert!(!state.check_url("https://www.rust-lang.org/learn", "https://rust-lang.org/learn", "", None));
-        assert!(!state.check_url("https://github.com/zephium-browser/Zephium", "https://example.com", "", None));
+        assert!(!state.check_url(
+            "https://www.rust-lang.org/learn",
+            "https://rust-lang.org/learn",
+            "",
+            None
+        ));
+        assert!(!state.check_url(
+            "https://github.com/zephium-browser/Zephium",
+            "https://example.com",
+            "",
+            None
+        ));
     }
 
     #[test]
     fn test_per_domain_shield_allowlist_bypass() {
         let mut state = AdblockInner::new();
-        assert!(state.check_url("https://www.google-analytics.com/analytics.js", "https://example.com", "", None));
+        assert!(state.check_url(
+            "https://www.google-analytics.com/analytics.js",
+            "https://example.com",
+            "",
+            None
+        ));
         state.toggle_domain("example.com");
-        assert!(!state.check_url("https://www.google-analytics.com/analytics.js", "https://example.com", "", None));
+        assert!(!state.check_url(
+            "https://www.google-analytics.com/analytics.js",
+            "https://example.com",
+            "",
+            None
+        ));
     }
 
     #[test]
     fn test_global_shield_toggle_disables_blocking() {
         let mut state = AdblockInner::new();
-        assert!(state.check_url("https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js", "https://example.com", "", None));
+        assert!(state.check_url(
+            "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js",
+            "https://example.com",
+            "",
+            None
+        ));
         state.toggle_global();
-        assert!(!state.check_url("https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js", "https://example.com", "", None));
+        assert!(!state.check_url(
+            "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js",
+            "https://example.com",
+            "",
+            None
+        ));
     }
 
     #[test]
     fn test_custom_filter_rule_addition() {
         let mut state = AdblockInner::new();
         // Verify default blocking works
-        assert!(state.check_url("https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js", "https://example.com", "", None));
+        assert!(state.check_url(
+            "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js",
+            "https://example.com",
+            "",
+            None
+        ));
         // Add custom rule for a new domain and verify it blocks too
         state.add_custom_rule("||custom-ad-server.net^");
-        let result = state.check_url("https://custom-ad-server.net/banner.jpg", "https://example.com", "", None);
+        let result = state.check_url(
+            "https://custom-ad-server.net/banner.jpg",
+            "https://example.com",
+            "",
+            None,
+        );
         assert!(result, "Custom rule should block custom-ad-server.net URLs");
     }
 
     #[test]
     fn test_extract_host() {
-        assert_eq!(extract_host("https://www.rust-lang.org/learn"), "www.rust-lang.org");
+        assert_eq!(
+            extract_host("https://www.rust-lang.org/learn"),
+            "www.rust-lang.org"
+        );
         assert_eq!(extract_host("http://localhost:1420/api"), "localhost");
         // Non-URL strings fall back to returning the stripped host-like substring
         let result = extract_host("not-a-url");
@@ -485,8 +574,18 @@ mod tests {
     #[test]
     fn test_blocked_event_counting() {
         let mut state = AdblockInner::new();
-        assert!(state.check_url("https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js", "https://example.com", "", Some("tab-1")));
-        assert!(state.check_url("https://www.google-analytics.com/analytics.js", "https://example.com", "", Some("tab-1")));
+        assert!(state.check_url(
+            "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js",
+            "https://example.com",
+            "",
+            Some("tab-1")
+        ));
+        assert!(state.check_url(
+            "https://www.google-analytics.com/analytics.js",
+            "https://example.com",
+            "",
+            Some("tab-1")
+        ));
         let status = state.get_shield_status(None, Some("tab-1"));
         assert_eq!(status.total_blocked, 2);
         assert_eq!(status.active_tab_blocked, 2);

@@ -1,3 +1,3 @@
 fn main() {
-  parikaram::run()
+    parikaram::run()
 }

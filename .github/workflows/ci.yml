@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Do NOT set RUSTFLAGS="-Dwarnings" globally: it also applies to dependencies.
+  # Clippy below enforces -D warnings for our own crate.
+
+jobs:
+  frontend-check:
+    name: Frontend types & build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx tsc --noEmit
+      - run: npm run build
+
+  rust-check-and-test:
+    name: Rust fmt, clippy & tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux Tauri & Keyring dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libsecret-1-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+      - name: Check formatting
+        working-directory: src-tauri
+        run: cargo fmt -- --check
+      - name: Clippy (warnings are errors)
+        working-directory: src-tauri
+        run: cargo clippy --all-targets -- -D warnings
+      # AiState uses an in-memory keyring under cfg(test), so no GNOME
+      # Secret Service / D-Bus daemon is required in headless CI.
+      - name: Run unit & integration tests
+        working-directory: src-tauri
+        run: cargo test -- --test-threads=1

@@ -5,13 +5,31 @@ use std::sync::Mutex;
 use tauri::{AppHandle, Manager};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Space { pub id: String, pub name: String, pub icon: String, pub color: String }
+pub struct Space {
+    pub id: String,
+    pub name: String,
+    pub icon: String,
+    pub color: String,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct TabInfo { pub id: String, pub space_id: String, pub title: String, pub url: String, pub pinned: bool, pub is_active: bool, pub is_loading: bool }
+pub struct TabInfo {
+    pub id: String,
+    pub space_id: String,
+    pub title: String,
+    pub url: String,
+    pub pinned: bool,
+    pub is_active: bool,
+    pub is_loading: bool,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub struct ViewportBounds { pub x: f64, pub y: f64, pub width: f64, pub height: f64 }
+pub struct ViewportBounds {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BrowserSnapshot {
@@ -27,8 +45,13 @@ pub struct BrowserSnapshot {
 #[allow(dead_code)]
 pub fn normalize_input_to_url(raw: &str) -> String {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed == "about:blank" { return "https://example.com".to_string(); }
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") || trimmed.starts_with("about:") {
+    if trimmed.is_empty() || trimmed == "about:blank" {
+        return "https://example.com".to_string();
+    }
+    if trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("about:")
+    {
         return trimmed.to_string();
     }
     if !trimmed.contains(' ') && trimmed.contains('.') {
@@ -39,30 +62,73 @@ pub fn normalize_input_to_url(raw: &str) -> String {
 }
 
 #[allow(dead_code)]
-pub fn compute_pane_rects(viewport: &ViewportBounds, has_split: bool) -> (ViewportBounds, Option<ViewportBounds>) {
+pub fn compute_pane_rects(
+    viewport: &ViewportBounds,
+    has_split: bool,
+) -> (ViewportBounds, Option<ViewportBounds>) {
     if !has_split || viewport.width <= 0.0 || viewport.height <= 0.0 {
         return (viewport.clone(), None);
     }
     let gap = 4.0;
     let left_width = (viewport.width - gap) / 2.0;
     let right_x = viewport.x + left_width + gap;
-    let left = ViewportBounds { x: viewport.x, y: viewport.y, width: left_width.max(0.0), height: viewport.height };
-    let right = Some(ViewportBounds { x: right_x, y: viewport.y, width: (viewport.width - gap - left_width).max(0.0), height: viewport.height });
+    let left = ViewportBounds {
+        x: viewport.x,
+        y: viewport.y,
+        width: left_width.max(0.0),
+        height: viewport.height,
+    };
+    let right = Some(ViewportBounds {
+        x: right_x,
+        y: viewport.y,
+        width: (viewport.width - gap - left_width).max(0.0),
+        height: viewport.height,
+    });
     (left, right)
 }
 
 pub struct BrowserInner {
-    pub spaces: Vec<Space>, pub active_space_id: String, pub tabs: Vec<TabInfo>,
-    pub active_tab_id: Option<String>, pub split_tab_id: Option<String>,
-    pub viewport: ViewportBounds, pub overlay_hidden: bool,
+    pub spaces: Vec<Space>,
+    pub active_space_id: String,
+    pub tabs: Vec<TabInfo>,
+    pub active_tab_id: Option<String>,
+    pub split_tab_id: Option<String>,
+    pub viewport: ViewportBounds,
+    pub overlay_hidden: bool,
 }
 
 impl Default for BrowserInner {
     fn default() -> Self {
-        let personal = Space { id: "space-personal".to_string(), name: "Personal".to_string(), icon: "folder".to_string(), color: "#6366f1".to_string() };
+        let personal = Space {
+            id: "space-personal".to_string(),
+            name: "Personal".to_string(),
+            icon: "folder".to_string(),
+            color: "#6366f1".to_string(),
+        };
         let sid = personal.id.clone();
-        let welcome_tab = TabInfo { id: uuid::Uuid::new_v4().to_string(), space_id: sid.clone(), title: "Welcome to Parikaram".to_string(), url: "https://example.com".to_string(), pinned: false, is_active: true, is_loading: false };
-        Self { spaces: vec![personal], active_space_id: sid, tabs: vec![welcome_tab], active_tab_id: Some(uuid::Uuid::new_v4().to_string()), split_tab_id: None, viewport: ViewportBounds { x: 0.0, y: 0.0, width: 1360.0, height: 860.0 }, overlay_hidden: false }
+        let welcome_tab = TabInfo {
+            id: uuid::Uuid::new_v4().to_string(),
+            space_id: sid.clone(),
+            title: "Welcome to Parikaram".to_string(),
+            url: "https://example.com".to_string(),
+            pinned: false,
+            is_active: true,
+            is_loading: false,
+        };
+        Self {
+            spaces: vec![personal],
+            active_space_id: sid,
+            tabs: vec![welcome_tab],
+            active_tab_id: Some(uuid::Uuid::new_v4().to_string()),
+            split_tab_id: None,
+            viewport: ViewportBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 1360.0,
+                height: 860.0,
+            },
+            overlay_hidden: false,
+        }
     }
 }
 
@@ -84,8 +150,12 @@ impl BrowserState {
     }
 }
 
-fn persist_workspace(store: &tauri::State<'_, crate::store::StoreState>, state: &BrowserState) -> Result<(), String> {
-    let tabs_json = serde_json::to_string(&state.0.lock().unwrap().tabs).map_err(|e| e.to_string())?;
+fn persist_workspace(
+    store: &tauri::State<'_, crate::store::StoreState>,
+    state: &BrowserState,
+) -> Result<(), String> {
+    let tabs_json =
+        serde_json::to_string(&state.0.lock().unwrap().tabs).map_err(|e| e.to_string())?;
     store.sync_workspace_snapshot("space-personal", &tabs_json)?;
     Ok(())
 }
@@ -95,13 +165,17 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
     use tauri::webview::WebviewBuilder;
     use tauri::{LogicalPosition, LogicalSize, Rect, WebviewUrl};
 
-    let Some(window) = app.get_window("main") else { return; };
-    let (primary_rect, split_rect) = compute_pane_rects(&snap.viewport, snap.split_tab_id.is_some());
+    let Some(window) = app.get_window("main") else {
+        return;
+    };
+    let (primary_rect, split_rect) =
+        compute_pane_rects(&snap.viewport, snap.split_tab_id.is_some());
 
     // Build shield init script for child webviews
     let shield_script = crate::adblock::AdblockInner::build_shield_init_script(true);
 
-    let valid_ids: std::collections::HashSet<String> = snap.tabs.iter().map(|t| t.id.clone()).collect();
+    let valid_ids: std::collections::HashSet<String> =
+        snap.tabs.iter().map(|t| t.id.clone()).collect();
 
     // app.webviews() returns (String label, Webview) tuples
     let mut existing_labels: Vec<String> = Vec::new();
@@ -132,35 +206,74 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
     // Show / position active tab at primary rect
     if let Some(ref aid) = snap.active_tab_id {
         let label = format!("tab-{}", aid);
-        if valid_ids.contains(aid) && !snap.overlay_hidden && snap.viewport.width > 10.0 && snap.viewport.height > 10.0 {
+        if valid_ids.contains(aid)
+            && !snap.overlay_hidden
+            && snap.viewport.width > 10.0
+            && snap.viewport.height > 10.0
+        {
             if let Some(wv) = app.get_webview(&label) {
-                let _ = wv.set_bounds(Rect { position: LogicalPosition::new(primary_rect.x, primary_rect.y).into(), size: LogicalSize::new(primary_rect.width, primary_rect.height).into() });
+                let _ = wv.set_bounds(Rect {
+                    position: LogicalPosition::new(primary_rect.x, primary_rect.y).into(),
+                    size: LogicalSize::new(primary_rect.width, primary_rect.height).into(),
+                });
                 let _ = wv.show();
             } else if let Some(tab) = snap.tabs.iter().find(|t| t.id == *aid) {
-                let parsed_url: tauri::Url = tab.url.parse().unwrap_or_else(|_| "https://example.com".parse().unwrap());
-                let _ = window.add_child(WebviewBuilder::new(&label, WebviewUrl::External(parsed_url)).auto_resize().initialization_script(&shield_script), LogicalPosition::new(primary_rect.x, primary_rect.y), LogicalSize::new(primary_rect.width, primary_rect.height));
+                let parsed_url: tauri::Url = tab
+                    .url
+                    .parse()
+                    .unwrap_or_else(|_| "https://example.com".parse().unwrap());
+                let _ = window.add_child(
+                    WebviewBuilder::new(&label, WebviewUrl::External(parsed_url))
+                        .auto_resize()
+                        .initialization_script(&shield_script),
+                    LogicalPosition::new(primary_rect.x, primary_rect.y),
+                    LogicalSize::new(primary_rect.width, primary_rect.height),
+                );
             }
         } else {
-            if let Some(wv) = app.get_webview(&format!("tab-{}", aid)) { let _ = wv.hide(); }
+            if let Some(wv) = app.get_webview(&format!("tab-{}", aid)) {
+                let _ = wv.hide();
+            }
         }
     }
 
     // Show / position split tab at secondary rect
     if let Some(ref sid) = snap.split_tab_id {
-        if valid_ids.contains(sid) && !snap.overlay_hidden && snap.viewport.width > 10.0 && snap.viewport.height > 10.0 {
+        if valid_ids.contains(sid)
+            && !snap.overlay_hidden
+            && snap.viewport.width > 10.0
+            && snap.viewport.height > 10.0
+        {
             if let Some(wv) = app.get_webview(&format!("tab-{}", sid)) {
                 if let Some(ref rr) = split_rect {
-                    let _ = wv.set_bounds(Rect { position: LogicalPosition::new(rr.x, rr.y).into(), size: LogicalSize::new(rr.width, rr.height).into() });
+                    let _ = wv.set_bounds(Rect {
+                        position: LogicalPosition::new(rr.x, rr.y).into(),
+                        size: LogicalSize::new(rr.width, rr.height).into(),
+                    });
                 }
                 let _ = wv.show();
             } else if let Some(tab) = snap.tabs.iter().find(|t| t.id == *sid) {
                 if let Some(ref rr) = split_rect {
-                    let parsed_url: tauri::Url = tab.url.parse().unwrap_or_else(|_| "https://example.com".parse().unwrap());
-                    let _ = window.add_child(WebviewBuilder::new(&format!("tab-{}", sid), WebviewUrl::External(parsed_url)).auto_resize().initialization_script(&shield_script), LogicalPosition::new(rr.x, rr.y), LogicalSize::new(rr.width, rr.height));
+                    let parsed_url: tauri::Url = tab
+                        .url
+                        .parse()
+                        .unwrap_or_else(|_| "https://example.com".parse().unwrap());
+                    let _ = window.add_child(
+                        WebviewBuilder::new(
+                            format!("tab-{}", sid),
+                            WebviewUrl::External(parsed_url),
+                        )
+                        .auto_resize()
+                        .initialization_script(&shield_script),
+                        LogicalPosition::new(rr.x, rr.y),
+                        LogicalSize::new(rr.width, rr.height),
+                    );
                 }
             }
         } else {
-            if let Some(wv) = app.get_webview(&format!("tab-{}", sid)) { let _ = wv.hide(); }
+            if let Some(wv) = app.get_webview(&format!("tab-{}", sid)) {
+                let _ = wv.hide();
+            }
         }
     }
 
@@ -168,7 +281,9 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
     for tab in &snap.tabs {
         if !visible_tab_ids.contains(&tab.id) || snap.overlay_hidden {
             let label = format!("tab-{}", tab.id);
-            if let Some(wv) = app.get_webview(&label) { let _ = wv.hide(); }
+            if let Some(wv) = app.get_webview(&label) {
+                let _ = wv.hide();
+            }
         }
     }
 }
@@ -189,19 +304,31 @@ macro_rules! sync_and_snapshot {
         };
         #[cfg(desktop)]
         sync_native_webviews($app, &snap);
-        Ok(serde_json::to_value(snap).map_err(|e| e.to_string())?)
+        serde_json::to_value(snap).map_err(|e| e.to_string())
     }};
 }
 
 #[tauri::command]
 pub async fn list_tabs(state: tauri::State<'_, BrowserState>) -> Result<serde_json::Value, String> {
-    serde_json::to_value(&state.snapshot()).map_err(|e| e.to_string())
+    serde_json::to_value(state.snapshot()).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub async fn create_space(app: AppHandle, store: tauri::State<'_, crate::store::StoreState>, state: tauri::State<'_, BrowserState>, name: String, icon: String, color: String) -> Result<serde_json::Value, String> {
+pub async fn create_space(
+    app: AppHandle,
+    store: tauri::State<'_, crate::store::StoreState>,
+    state: tauri::State<'_, BrowserState>,
+    name: String,
+    icon: String,
+    color: String,
+) -> Result<serde_json::Value, String> {
     let sid = uuid::Uuid::new_v4().to_string();
-    let space = Space { id: sid.clone(), name, icon, color };
+    let space = Space {
+        id: sid.clone(),
+        name,
+        icon,
+        color,
+    };
     let mut inner = state.0.lock().map_err(|e| e.to_string())?;
     inner.spaces.push(space);
     drop(inner);
@@ -210,12 +337,25 @@ pub async fn create_space(app: AppHandle, store: tauri::State<'_, crate::store::
 }
 
 #[tauri::command]
-pub async fn switch_space(app: AppHandle, store: tauri::State<'_, crate::store::StoreState>, state: tauri::State<'_, BrowserState>, space_id: String) -> Result<serde_json::Value, String> {
+pub async fn switch_space(
+    app: AppHandle,
+    store: tauri::State<'_, crate::store::StoreState>,
+    state: tauri::State<'_, BrowserState>,
+    space_id: String,
+) -> Result<serde_json::Value, String> {
     let mut inner = state.0.lock().map_err(|e| e.to_string())?;
     inner.active_space_id = space_id.clone();
-    for t in &mut inner.tabs { if t.is_active && t.space_id != space_id { t.is_active = false } }
     for t in &mut inner.tabs {
-        if t.space_id == space_id && !t.pinned { t.is_active = true; inner.active_tab_id = Some(t.id.clone()); break }
+        if t.is_active && t.space_id != space_id {
+            t.is_active = false
+        }
+    }
+    for t in &mut inner.tabs {
+        if t.space_id == space_id && !t.pinned {
+            t.is_active = true;
+            inner.active_tab_id = Some(t.id.clone());
+            break;
+        }
     }
     drop(inner);
     persist_workspace(&store, &state).ok();
@@ -223,9 +363,20 @@ pub async fn switch_space(app: AppHandle, store: tauri::State<'_, crate::store::
 }
 
 #[tauri::command]
-pub async fn create_tab(app: AppHandle, store: tauri::State<'_, crate::store::StoreState>, state: tauri::State<'_, BrowserState>, adblock: tauri::State<'_, crate::adblock::AdblockState>, url: Option<String>, pinned: Option<bool>) -> Result<serde_json::Value, String> {
+pub async fn create_tab(
+    app: AppHandle,
+    store: tauri::State<'_, crate::store::StoreState>,
+    state: tauri::State<'_, BrowserState>,
+    adblock: tauri::State<'_, crate::adblock::AdblockState>,
+    url: Option<String>,
+    pinned: Option<bool>,
+) -> Result<serde_json::Value, String> {
     let mut inner = state.0.lock().map_err(|e| e.to_string())?;
-    for t in &mut inner.tabs { if t.is_active { t.is_active = false } }
+    for t in &mut inner.tabs {
+        if t.is_active {
+            t.is_active = false
+        }
+    }
     let tid = uuid::Uuid::new_v4().to_string();
     let mut target_url = url.unwrap_or_else(|| normalize_input_to_url(""));
     // Block ad/tracker URLs on tab creation
@@ -235,7 +386,15 @@ pub async fn create_tab(app: AppHandle, store: tauri::State<'_, crate::store::St
             target_url = "https://example.com".to_string();
         }
     }
-    let new_tab = TabInfo { id: tid.clone(), space_id: inner.active_space_id.clone(), title: "New Tab".to_string(), url: target_url, pinned: pinned.unwrap_or(false), is_active: true, is_loading: false };
+    let new_tab = TabInfo {
+        id: tid.clone(),
+        space_id: inner.active_space_id.clone(),
+        title: "New Tab".to_string(),
+        url: target_url,
+        pinned: pinned.unwrap_or(false),
+        is_active: true,
+        is_loading: false,
+    };
     inner.tabs.push(new_tab);
     inner.active_tab_id = Some(tid.clone());
     drop(inner);
@@ -244,16 +403,32 @@ pub async fn create_tab(app: AppHandle, store: tauri::State<'_, crate::store::St
 }
 
 #[tauri::command]
-pub async fn activate_tab(app: AppHandle, state: tauri::State<'_, BrowserState>, tab_id: String) -> Result<serde_json::Value, String> {
+pub async fn activate_tab(
+    app: AppHandle,
+    state: tauri::State<'_, BrowserState>,
+    tab_id: String,
+) -> Result<serde_json::Value, String> {
     let mut inner = state.0.lock().map_err(|e| e.to_string())?;
-    for t in &mut inner.tabs { if t.is_active && t.id != tab_id { t.is_active = false } }
-    if let Some(t) = inner.tabs.iter_mut().find(|t| t.id == tab_id) { t.is_active = true; inner.active_tab_id = Some(tab_id.clone()); }
+    for t in &mut inner.tabs {
+        if t.is_active && t.id != tab_id {
+            t.is_active = false
+        }
+    }
+    if let Some(t) = inner.tabs.iter_mut().find(|t| t.id == tab_id) {
+        t.is_active = true;
+        inner.active_tab_id = Some(tab_id.clone());
+    }
     drop(inner);
     sync_and_snapshot!(&app, &state)
 }
 
 #[tauri::command]
-pub async fn close_tab(app: AppHandle, store: tauri::State<'_, crate::store::StoreState>, state: tauri::State<'_, BrowserState>, tab_id: String) -> Result<serde_json::Value, String> {
+pub async fn close_tab(
+    app: AppHandle,
+    store: tauri::State<'_, crate::store::StoreState>,
+    state: tauri::State<'_, BrowserState>,
+    tab_id: String,
+) -> Result<serde_json::Value, String> {
     let mut inner = state.0.lock().map_err(|e| e.to_string())?;
     if let Some(idx) = inner.tabs.iter().position(|t| t.id == tab_id) {
         let was_active = inner.tabs[idx].is_active;
@@ -261,18 +436,29 @@ pub async fn close_tab(app: AppHandle, store: tauri::State<'_, crate::store::Sto
         if was_active {
             let mut candidates: Vec<String> = Vec::new();
             for t in &inner.tabs {
-                if t.space_id == inner.active_space_id && !t.pinned { candidates.push(t.id.clone()); break }
+                if t.space_id == inner.active_space_id && !t.pinned {
+                    candidates.push(t.id.clone());
+                    break;
+                }
             }
             if candidates.is_empty() {
-                if let Some(first) = inner.tabs.first() { candidates.push(first.id.clone()); }
+                if let Some(first) = inner.tabs.first() {
+                    candidates.push(first.id.clone());
+                }
             }
             if !candidates.is_empty() {
-                for t in &mut inner.tabs { t.is_active = false; }
-                if let Some(ref cid) = candidates.first() {
-                    if let Some(t) = inner.tabs.iter_mut().find(|t| t.id == **cid) { t.is_active = true; }
-                    inner.active_tab_id = Some((*cid).clone());
+                for t in &mut inner.tabs {
+                    t.is_active = false;
                 }
-            } else { inner.active_tab_id = None; }
+                if let Some(cid) = candidates.first() {
+                    if let Some(t) = inner.tabs.iter_mut().find(|t| t.id == *cid) {
+                        t.is_active = true;
+                    }
+                    inner.active_tab_id = Some(cid.clone());
+                }
+            } else {
+                inner.active_tab_id = None;
+            }
         }
     }
     drop(inner);
@@ -281,7 +467,14 @@ pub async fn close_tab(app: AppHandle, store: tauri::State<'_, crate::store::Sto
 }
 
 #[tauri::command]
-pub async fn navigate_tab(app: AppHandle, store: tauri::State<'_, crate::store::StoreState>, state: tauri::State<'_, BrowserState>, adblock: tauri::State<'_, crate::adblock::AdblockState>, tab_id: String, input: String) -> Result<serde_json::Value, String> {
+pub async fn navigate_tab(
+    app: AppHandle,
+    store: tauri::State<'_, crate::store::StoreState>,
+    state: tauri::State<'_, BrowserState>,
+    adblock: tauri::State<'_, crate::adblock::AdblockState>,
+    tab_id: String,
+    input: String,
+) -> Result<serde_json::Value, String> {
     let resolved_url = normalize_input_to_url(&input);
     // Block ad/tracker URLs on navigation
     let final_url = {
@@ -306,7 +499,9 @@ pub async fn navigate_tab(app: AppHandle, store: tauri::State<'_, crate::store::
 
     #[cfg(desktop)]
     {
-        let new_url: tauri::Url = normalize_input_to_url(&input).parse().unwrap_or_else(|_| "https://example.com".parse().unwrap());
+        let new_url: tauri::Url = normalize_input_to_url(&input)
+            .parse()
+            .unwrap_or_else(|_| "https://example.com".parse().unwrap());
         if let Some(wv) = app.get_webview(&format!("tab-{}", tab_id)) {
             let _ = wv.navigate(new_url);
         }
@@ -316,16 +511,28 @@ pub async fn navigate_tab(app: AppHandle, store: tauri::State<'_, crate::store::
 }
 
 #[tauri::command]
-pub async fn set_split_tabs(app: AppHandle, state: tauri::State<'_, BrowserState>, secondary_tab_id: Option<String>) -> Result<serde_json::Value, String> {
+pub async fn set_split_tabs(
+    app: AppHandle,
+    state: tauri::State<'_, BrowserState>,
+    secondary_tab_id: Option<String>,
+) -> Result<serde_json::Value, String> {
     let mut inner = state.0.lock().map_err(|e| e.to_string())?;
-    if let Some(ref sid) = secondary_tab_id { if !inner.tabs.iter().any(|t| t.id == *sid) { return Err("Tab not found".to_string()); } }
+    if let Some(ref sid) = secondary_tab_id {
+        if !inner.tabs.iter().any(|t| t.id == *sid) {
+            return Err("Tab not found".to_string());
+        }
+    }
     inner.split_tab_id = secondary_tab_id;
     drop(inner);
     sync_and_snapshot!(&app, &state)
 }
 
 #[tauri::command]
-pub async fn set_viewport_bounds(app: AppHandle, state: tauri::State<'_, BrowserState>, bounds: ViewportBounds) -> Result<serde_json::Value, String> {
+pub async fn set_viewport_bounds(
+    app: AppHandle,
+    state: tauri::State<'_, BrowserState>,
+    bounds: ViewportBounds,
+) -> Result<serde_json::Value, String> {
     let mut inner = state.0.lock().map_err(|e| e.to_string())?;
     inner.viewport = bounds.clone();
     drop(inner);
@@ -333,7 +540,11 @@ pub async fn set_viewport_bounds(app: AppHandle, state: tauri::State<'_, Browser
 }
 
 #[tauri::command]
-pub async fn set_overlay_hidden(app: AppHandle, state: tauri::State<'_, BrowserState>, hidden: bool) -> Result<serde_json::Value, String> {
+pub async fn set_overlay_hidden(
+    app: AppHandle,
+    state: tauri::State<'_, BrowserState>,
+    hidden: bool,
+) -> Result<serde_json::Value, String> {
     let mut inner = state.0.lock().map_err(|e| e.to_string())?;
     inner.overlay_hidden = hidden;
     drop(inner);
@@ -341,24 +552,42 @@ pub async fn set_overlay_hidden(app: AppHandle, state: tauri::State<'_, BrowserS
 }
 
 #[tauri::command]
-pub async fn reload_tab(app: AppHandle, state: tauri::State<'_, BrowserState>, tab_id: String) -> Result<serde_json::Value, String> {
+pub async fn reload_tab(
+    app: AppHandle,
+    state: tauri::State<'_, BrowserState>,
+    tab_id: String,
+) -> Result<serde_json::Value, String> {
     #[cfg(desktop)]
-    if let Some(wv) = app.get_webview(&format!("tab-{}", tab_id)) { let _ = wv.reload(); }
-    Ok(serde_json::to_value(state.snapshot()).map_err(|e| e.to_string())?)
+    if let Some(wv) = app.get_webview(&format!("tab-{}", tab_id)) {
+        let _ = wv.reload();
+    }
+    serde_json::to_value(state.snapshot()).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub async fn go_back_tab(app: AppHandle, state: tauri::State<'_, BrowserState>, tab_id: String) -> Result<serde_json::Value, String> {
+pub async fn go_back_tab(
+    app: AppHandle,
+    state: tauri::State<'_, BrowserState>,
+    tab_id: String,
+) -> Result<serde_json::Value, String> {
     #[cfg(desktop)]
-    if let Some(wv) = app.get_webview(&format!("tab-{}", tab_id)) { let _ = wv.eval("history.back()"); }
-    Ok(serde_json::to_value(state.snapshot()).map_err(|e| e.to_string())?)
+    if let Some(wv) = app.get_webview(&format!("tab-{}", tab_id)) {
+        let _ = wv.eval("history.back()");
+    }
+    serde_json::to_value(state.snapshot()).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub async fn go_forward_tab(app: AppHandle, state: tauri::State<'_, BrowserState>, tab_id: String) -> Result<serde_json::Value, String> {
+pub async fn go_forward_tab(
+    app: AppHandle,
+    state: tauri::State<'_, BrowserState>,
+    tab_id: String,
+) -> Result<serde_json::Value, String> {
     #[cfg(desktop)]
-    if let Some(wv) = app.get_webview(&format!("tab-{}", tab_id)) { let _ = wv.eval("history.forward()"); }
-    Ok(serde_json::to_value(state.snapshot()).map_err(|e| e.to_string())?)
+    if let Some(wv) = app.get_webview(&format!("tab-{}", tab_id)) {
+        let _ = wv.eval("history.forward()");
+    }
+    serde_json::to_value(state.snapshot()).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -367,8 +596,14 @@ mod tests {
 
     #[test]
     fn test_normalize_url_schemes() {
-        assert_eq!(normalize_input_to_url("https://rust-lang.org"), "https://rust-lang.org");
-        assert_eq!(normalize_input_to_url("http://localhost:1420"), "http://localhost:1420");
+        assert_eq!(
+            normalize_input_to_url("https://rust-lang.org"),
+            "https://rust-lang.org"
+        );
+        assert_eq!(
+            normalize_input_to_url("http://localhost:1420"),
+            "http://localhost:1420"
+        );
     }
 
     #[test]
@@ -387,7 +622,12 @@ mod tests {
 
     #[test]
     fn test_compute_pane_rects_single_and_split() {
-        let vp = ViewportBounds { x: 0.0, y: 0.0, width: 1360.0, height: 860.0 };
+        let vp = ViewportBounds {
+            x: 0.0,
+            y: 0.0,
+            width: 1360.0,
+            height: 860.0,
+        };
         let (left, right) = compute_pane_rects(&vp, false);
         assert_eq!(left, vp);
         assert!(right.is_none());
