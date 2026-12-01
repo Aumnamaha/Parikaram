@@ -8,13 +8,13 @@ repos:
         name: ESLint (staged TS/TSX)
         entry: npx eslint --max-warnings=0
         language: system
-        types_or: [ts, tsx]
+        files: ^src/.*\.(ts|tsx)$
 
       - id: tsc-check
         name: TypeScript typecheck
         entry: npx tsc --noEmit
         language: system
-        types_or: [ts, tsx]
+        files: ^(src/.*\.(ts|tsx)$|tsconfig\.json$)
         pass_filenames: false
 
       # Rust fmt and clippy
