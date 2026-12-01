@@ -1,7 +1,8 @@
-import { useEffect, useState, useCallback } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { X } from "lucide-react";
 import type { BrowserSnapshot, AppInfo } from "./types/browser";
-import type { ProfileRecord, BookmarkEntry, NoteEntry, TaskEntry, DrawerTab, ShieldStatus } from "./types/store";
+import type { ProfileRecord, BookmarkEntry, DrawerTab, ShieldStatus } from "./types/store";
 import type { DragRegionStyle } from "./types/style";
 import { Sidebar } from "./components/Sidebar";
 import { TopBar } from "./components/TopBar";
@@ -38,147 +39,189 @@ function App() {
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [aiSidebarOpen, setAiSidebarOpen] = useState(false);
   const [workMode, setWorkMode] = useState(false);
+  const [shieldPopoverOpen, setShieldPopoverOpen] = useState(false);
 
   // Store state (Phase 3B)
-  const [_profiles, setProfiles] = useState<ProfileRecord[]>([]);
-  const [_activeProfileId, setActiveProfileId] = useState("default");
+  const [profiles, setProfiles] = useState<ProfileRecord[]>([]);
+  const [activeProfileId, setActiveProfileId] = useState("default");
   const [bookmarks, setBookmarks] = useState<BookmarkEntry[]>([]);
-  const [, setNotes] = useState<NoteEntry[]>([]);
-  const [, setTasks] = useState<TaskEntry[]>([]);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerTab, setDrawerTab] = useState<DrawerTab>("history");
 
   // Shield state (Phase 4)
   const [shieldStatus, setShieldStatus] = useState<ShieldStatus | null>(null);
 
+  // Latest snapshot for keyboard handlers, so the listener is registered once
+  // instead of being torn down and re-added on every tab change.
+  const snapRef = useRef(snap);
+  useEffect(() => {
+    snapRef.current = snap;
+  }, [snap]);
+
   const refreshTabs = useCallback(async () => {
     try {
       const data = await invoke("list_tabs") as BrowserSnapshot;
-      if (data && data.tabs.length > 0) setSnap(data);
+      // An empty tab list is a valid state (all tabs closed) — do not keep stale tabs.
+      if (data) setSnap(data);
     } catch (e) { console.error("Failed to list tabs:", e); }
   }, []);
 
   const refreshStore = useCallback(async () => {
     try {
-      const [profilesResult, bookmarksResult, notesResult, tasksResult] = await Promise.all([
+      const [profilesResult, bookmarksResult] = await Promise.all([
         invoke("list_profiles").then((r) => {
           const data = r as [ProfileRecord[], string];
           setActiveProfileId(data[1]);
           return data[0];
         }),
         invoke("list_bookmarks").then((r) => r as BookmarkEntry[]),
-        invoke("list_notes").then((r) => r as NoteEntry[]),
-        invoke("list_tasks").then((r) => r as TaskEntry[]),
       ]);
       setProfiles(profilesResult);
       setBookmarks(bookmarksResult);
-      setNotes(notesResult);
-      setTasks(tasksResult);
     } catch (e) { console.error("Failed to refresh store:", e); }
   }, []);
 
   const fetchShieldStatus = useCallback(() => {
-    if (!snap.active_tab_id) return;
-    invoke("get_shield_status", { activeUrl: snap.tabs.find(t => t.id === snap.active_tab_id)?.url, activeTabId: snap.active_tab_id })
+    const current = snapRef.current;
+    if (!current.active_tab_id) return;
+    invoke("get_shield_status", {
+      activeUrl: current.tabs.find((t) => t.id === current.active_tab_id)?.url,
+      activeTabId: current.active_tab_id,
+    })
       .then((data) => setShieldStatus(data as ShieldStatus))
       .catch((e) => console.error("Failed to fetch shield status:", e));
-  }, [snap]);
+  }, []);
 
   const toggleSplitView = useCallback(async () => {
-    if (!snap) return;
-    if (snap.split_tab_id) {
+    const current = snapRef.current;
+    if (current.split_tab_id) {
       await invoke("set_split_tabs", { secondaryTabId: null }).then(refreshTabs).catch(console.error);
-    } else {
-      const tabs = snap.tabs.filter((t) => t.space_id === snap.active_space_id && !t.pinned);
-      const currentIndex = tabs.findIndex((t) => t.id === snap.active_tab_id);
-      const nextTabId = tabs[(currentIndex + 1) % tabs.length]?.id || null;
-      await invoke("set_split_tabs", { secondaryTabId: nextTabId }).then(refreshTabs).catch(console.error);
+      return;
     }
-  }, [snap, refreshTabs]);
+    // Splitting with a single tab would open the same page twice.
+    const candidates = current.tabs.filter((t) => t.space_id === current.active_space_id && !t.pinned);
+    const nextTab = candidates.find((t) => t.id !== current.active_tab_id);
+    if (!nextTab) return;
+    await invoke("set_split_tabs", { secondaryTabId: nextTab.id }).then(refreshTabs).catch(console.error);
+  }, [refreshTabs]);
 
-  // Initialize all data in parallel; errors don't block UI from rendering.
-  // The DEFAULT_SNAPSHOT ensures the UI is immediately interactive on frame 1.
+  // Initialize once. Kept separate from the shield refresh so a tab change
+  // never re-fetches profiles, bookmarks and app info.
   useEffect(() => {
+    let cancelled = false;
     const initialize = async () => {
       const results = await Promise.allSettled([
         refreshTabs(),
-        invoke("get_app_info").then((info) => setAppInfo(info as AppInfo)).catch(console.error),
+        invoke("get_app_info").then((info) => {
+          if (!cancelled) setAppInfo(info as AppInfo);
+        }),
         refreshStore(),
       ]);
+      if (cancelled) return;
       const rejected = results.filter((r): r is PromiseRejectedResult => r.status === "rejected");
       if (rejected.length > 0) {
         setError(rejected.map((r) => String(r.reason)).join("; ") || "Some initial data failed to load");
       }
     };
     void initialize();
-    void fetchShieldStatus();
-  }, [refreshTabs, refreshStore, fetchShieldStatus]);
+    return () => { cancelled = true; };
+  }, [refreshTabs, refreshStore]);
 
-  // Hide native child WebViews when in Work Canvas mode or command palette open
-  const setOverlayHidden = useCallback((hidden: boolean) => {
-    invoke("set_overlay_hidden", { hidden }).catch(console.error);
-  }, []);
-
-  // Stable handler so TopBar's shield-popover effect does not re-run every render.
-  const handleShieldPopoverToggle = useCallback((open: boolean) => {
-    invoke("set_overlay_hidden", { hidden: open }).catch(console.error);
-  }, []);
-
+  // Shield counters are per active tab, so refresh whenever the snapshot changes.
   useEffect(() => {
-    const overlayHidden = workMode || commandPaletteOpen;
-    setOverlayHidden(overlayHidden);
-  }, [workMode, commandPaletteOpen, setOverlayHidden]);
+    fetchShieldStatus();
+  }, [snap, fetchShieldStatus]);
+
+  // Single source of truth for whether native child webviews must be hidden.
+  const overlayHidden = workMode || commandPaletteOpen || shieldPopoverOpen;
+  useEffect(() => {
+    invoke("set_overlay_hidden", { hidden: overlayHidden }).catch(console.error);
+  }, [overlayHidden]);
 
   // Keyboard shortcuts
   useEffect(() => {
-    const handler = (e: KeyboardEvent) => {
-      const isCtrlOrCmd = e.ctrlKey || e.metaKey;
+    const focusOmnibox = () => {
+      document.querySelector<HTMLInputElement>("[data-omnibox='true']")?.focus();
+    };
 
-      if (isCtrlOrCmd && e.key === "t") {
-        e.preventDefault();
-        invoke("create_tab", { url: null, pinned: false }).then(refreshTabs).catch(console.error);
-      } else if (isCtrlOrCmd && e.key === "w") {
-        e.preventDefault();
-        if (snap.active_tab_id) invoke("close_tab", { tabId: snap.active_tab_id }).then(refreshTabs).catch(console.error);
-      } else if (isCtrlOrCmd && e.key === "l") {
-        e.preventDefault();
-        const input = document.querySelector<HTMLInputElement>('input[placeholder*="Search"]');
-        input?.focus();
-      } else if (isCtrlOrCmd && e.key === "\\") {
-        e.preventDefault();
-        toggleSplitView();
-      } else if (isCtrlOrCmd && e.shiftKey && e.key === " ") {
-        e.preventDefault();
-        setCommandPaletteOpen((prev) => !prev);
-      } else if (isCtrlOrCmd && e.key === "h" && e.shiftKey) {
-        e.preventDefault();
-        setDrawerOpen(true);
-        setDrawerTab("history");
-      } else if (isCtrlOrCmd && e.key === "d" && e.shiftKey) {
-        e.preventDefault();
-        setDrawerOpen((prev) => !prev);
-      } else if ((isCtrlOrCmd || e.metaKey) && e.key === "e") {
-        e.preventDefault();
-        setAiSidebarOpen((prev) => !prev);
-      } else if (isCtrlOrCmd && e.shiftKey && (e.key === "w" || e.key === "W")) {
-        e.preventDefault();
-        setWorkMode((p) => !p);
-      } else if (e.key === "Escape") {
+    const handler = (e: KeyboardEvent) => {
+      const mod = e.ctrlKey || e.metaKey;
+
+      if (e.key === "Escape") {
         if (commandPaletteOpen) setCommandPaletteOpen(false);
         if (drawerOpen) setDrawerOpen(false);
+        return;
+      }
+      if (!mod) return;
+
+      const tabId = snapRef.current.active_tab_id;
+
+      // Shift combinations must be matched first: Ctrl+Shift+W is the canvas
+      // toggle, not "close tab".
+      if (e.shiftKey) {
+        switch (e.key.toLowerCase()) {
+          case "w":
+            e.preventDefault();
+            setWorkMode((p) => !p);
+            return;
+          case "h":
+            e.preventDefault();
+            setDrawerTab("history");
+            setDrawerOpen(true);
+            return;
+          case "d":
+            e.preventDefault();
+            setDrawerOpen((p) => !p);
+            return;
+          case " ":
+            e.preventDefault();
+            setCommandPaletteOpen((p) => !p);
+            return;
+          default:
+            return;
+        }
+      }
+
+      switch (e.key.toLowerCase()) {
+        case "t":
+          e.preventDefault();
+          invoke("create_tab", { url: null, pinned: false }).then(refreshTabs).catch(console.error);
+          return;
+        case "w":
+          e.preventDefault();
+          if (tabId) invoke("close_tab", { tabId }).then(refreshTabs).catch(console.error);
+          return;
+        case "l":
+          e.preventDefault();
+          focusOmnibox();
+          return;
+        case "\\":
+          e.preventDefault();
+          void toggleSplitView();
+          return;
+        case "e":
+          e.preventDefault();
+          setAiSidebarOpen((p) => !p);
+          return;
+        default:
+          return;
       }
     };
 
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, [snap, commandPaletteOpen, drawerOpen, aiSidebarOpen, workMode, refreshTabs, toggleSplitView]);
+  }, [commandPaletteOpen, drawerOpen, refreshTabs, toggleSplitView]);
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#090b10] select-none text-zinc-200">
       {/* Error banner */}
       {error && (
-        <div className="z-50 border-b border-red-500/20 bg-red-500/[0.06] px-3 py-1.5 text-[11px] text-red-400" style={{ WebkitAppRegion: "no-drag" } as DragRegionStyle}>
-          <span className="mr-1">⚠</span>{error}
+        <div role="alert" className="z-50 flex items-center gap-2 border-b border-red-500/20 bg-red-500/[0.06] px-3 py-1.5 text-[11px] text-red-400" style={{ WebkitAppRegion: "no-drag" } as DragRegionStyle}>
+          <span aria-hidden="true">⚠</span>
+          <span className="flex-1 truncate">{error}</span>
+          <button onClick={() => setError(null)} aria-label="Dismiss error" className="flex h-4 w-4 items-center justify-center rounded hover:bg-red-500/20">
+            <X size={11} />
+          </button>
         </div>
       )}
 
@@ -190,7 +233,9 @@ function App() {
         onOpenCommandPalette={() => setCommandPaletteOpen(true)}
         onToggleAiSidebar={() => setAiSidebarOpen((p) => !p)}
         shieldStatus={shieldStatus}
-        onShieldPopoverToggle={handleShieldPopoverToggle}
+        onShieldStatusChange={setShieldStatus}
+        shieldOpen={shieldPopoverOpen}
+        onShieldPopoverToggle={setShieldPopoverOpen}
         workMode={workMode}
         onToggleWorkMode={() => setWorkMode((p) => !p)}
       />
@@ -216,8 +261,8 @@ function App() {
             onRefresh={refreshTabs}
             collapsed={sidebarCollapsed}
             onToggleCollapse={() => setSidebarCollapsed((p) => !p)}
-            profiles={_profiles}
-            activeProfileId={_activeProfileId}
+            profiles={profiles}
+            activeProfileId={activeProfileId}
           />
 
           {/* Main viewport area — Zephium inset framed card */}
@@ -229,8 +274,10 @@ function App() {
               <WorkspaceDrawer
                 open={drawerOpen}
                 activeTab={drawerTab}
+                activeTabId={snap.active_tab_id}
                 onClose={() => setDrawerOpen(false)}
                 onTabChange={(tab) => setDrawerTab(tab)}
+                onRefresh={refreshTabs}
               />
             )}
 
@@ -244,7 +291,14 @@ function App() {
 
       {/* Command Palette (browser mode only) */}
       {!workMode && commandPaletteOpen && (
-        <CommandPalette snap={snap} onRefresh={refreshTabs} onClose={() => setCommandPaletteOpen(false)} onToggleAiSidebar={() => setAiSidebarOpen((p) => !p)} />
+        <CommandPalette
+          snap={snap}
+          workMode={workMode}
+          onRefresh={refreshTabs}
+          onClose={() => setCommandPaletteOpen(false)}
+          onToggleAiSidebar={() => setAiSidebarOpen(true)}
+          onToggleWorkMode={() => setWorkMode((p) => !p)}
+        />
       )}
     </div>
   );

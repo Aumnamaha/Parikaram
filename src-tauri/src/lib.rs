@@ -67,38 +67,65 @@ pub fn run() {
             for s in &spaces_json {
                 browser_inner.spaces.push(browser::Space {
                     id: s["id"].as_str().unwrap_or("").to_string(),
-                    name: s["name"].as_str().unwrap_or("").to_string(),
+                    name: s["name"].as_str().unwrap_or("Personal").to_string(),
                     icon: s["icon"].as_str().unwrap_or("folder").to_string(),
                     color: s["color"].as_str().unwrap_or("#6366f1").to_string(),
                 });
             }
+            if browser_inner.spaces.is_empty() {
+                browser_inner.spaces.push(browser::Space {
+                    id: "space-personal".to_string(),
+                    name: "Personal".to_string(),
+                    icon: "folder".to_string(),
+                    color: "#6366f1".to_string(),
+                });
+            }
+            browser_inner.active_space_id = browser_inner.spaces[0].id.clone();
 
-            // Load persisted tabs (unpinned only, from DB)
+            // Restore tabs with their real ids, space and pinned flag. Generating
+            // fresh ids orphaned every child WebView on each launch.
             for t in &tabs_json {
+                let id = t["id"].as_str().unwrap_or("");
+                let space_id = t["space_id"].as_str().unwrap_or("");
                 browser_inner.tabs.push(browser::TabInfo {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    space_id: "space-personal".to_string(),
+                    id: if id.is_empty() {
+                        uuid::Uuid::new_v4().to_string()
+                    } else {
+                        id.to_string()
+                    },
+                    space_id: if browser_inner.spaces.iter().any(|s| s.id == space_id) {
+                        space_id.to_string()
+                    } else {
+                        browser_inner.active_space_id.clone()
+                    },
                     title: t["title"].as_str().unwrap_or("Untitled").to_string(),
                     url: t["url"]
                         .as_str()
                         .unwrap_or("https://example.com")
                         .to_string(),
-                    pinned: false,
+                    pinned: t["pinned"].as_bool().unwrap_or(false),
                     is_active: false,
                     is_loading: false,
                 });
             }
 
-            // Reactivate first unpinned tab or create welcome tab if none
-            if browser_inner.tabs.is_empty() {
-                let sid = "space-personal".to_string();
+            // Activate the first unpinned tab of the active space, else any tab;
+            // create a welcome tab when the workspace is empty.
+            let active_space = browser_inner.active_space_id.clone();
+            let active_index = browser_inner
+                .tabs
+                .iter()
+                .position(|t| t.space_id == active_space && !t.pinned)
+                .or_else(|| browser_inner.tabs.iter().position(|t| !t.pinned))
+                .or_else(|| (!browser_inner.tabs.is_empty()).then_some(0));
+
+            if let Some(index) = active_index {
+                let id = browser_inner.tabs[index].id.clone();
+                browser_inner.tabs[index].is_active = true;
+                browser_inner.active_tab_id = Some(id);
+            } else {
+                let sid = active_space;
                 let tid = uuid::Uuid::new_v4().to_string();
-                browser_inner.spaces.push(browser::Space {
-                    id: sid.clone(),
-                    name: "Personal".to_string(),
-                    icon: "folder".to_string(),
-                    color: "#6366f1".to_string(),
-                });
                 browser_inner.tabs.push(browser::TabInfo {
                     id: tid.clone(),
                     space_id: sid,
@@ -109,9 +136,6 @@ pub fn run() {
                     is_loading: false,
                 });
                 browser_inner.active_tab_id = Some(tid);
-            } else if let Some(t) = browser_inner.tabs.iter_mut().find(|t| !t.pinned) {
-                t.is_active = true;
-                browser_inner.active_tab_id = Some(t.id.clone());
             }
 
             let browser_state = browser::BrowserState(std::sync::Mutex::new(browser_inner));
@@ -134,6 +158,7 @@ pub fn run() {
             browser::create_tab,
             browser::activate_tab,
             browser::close_tab,
+            browser::set_tab_pinned,
             browser::navigate_tab,
             browser::set_split_tabs,
             browser::set_viewport_bounds,

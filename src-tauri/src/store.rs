@@ -185,23 +185,52 @@ impl StoreInner {
 
         let tabs: Vec<serde_json::Value> =
             serde_json::from_str(tabs_json).map_err(|e| e.to_string())?;
-        for t in &tabs {
-            if !t["pinned"].as_bool().unwrap_or(false) {
-                let so = t["sort_order"].as_i64().unwrap_or(0);
-                self.conn.execute(
+        // Pinned tabs are real tabs: they must survive a restart too.
+        for (i, t) in tabs.iter().enumerate() {
+            let so = t["sort_order"].as_i64().unwrap_or(i as i64);
+            self.conn
+                .execute(
                     "INSERT INTO tabs (id, profile_id, space_id, title, url, pinned, sort_order) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                     rusqlite::params![
                         t["id"].as_str().unwrap_or(""),
                         &self.active_profile_id,
                         &space_id,
                         t["title"].as_str().unwrap_or(""),
                         t["url"].as_str().unwrap_or(""),
-                        0i32,
+                        t["pinned"].as_bool().unwrap_or(false),
                         so,
                     ],
-                ).map_err(|e| e.to_string())?;
-            }
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn save_spaces_snapshot(&self, spaces_json: &str) -> Result<(), String> {
+        let spaces: Vec<serde_json::Value> =
+            serde_json::from_str(spaces_json).map_err(|e| e.to_string())?;
+        self.conn
+            .execute(
+                "DELETE FROM spaces WHERE profile_id=?1",
+                rusqlite::params![&self.active_profile_id],
+            )
+            .map_err(|e| e.to_string())?;
+        for (i, s) in spaces.iter().enumerate() {
+            self.conn
+                .execute(
+                    "INSERT OR REPLACE INTO spaces (id, profile_id, name, icon, color, sort_order) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    rusqlite::params![
+                        s["id"].as_str().unwrap_or(""),
+                        &self.active_profile_id,
+                        s["name"].as_str().unwrap_or("Space"),
+                        s["icon"].as_str().unwrap_or("folder"),
+                        s["color"].as_str().unwrap_or("#6366f1"),
+                        i as i64,
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
         }
         Ok(())
     }
@@ -235,7 +264,7 @@ impl StoreInner {
         let mut stmt2 = self
             .conn
             .prepare(
-                "SELECT id, title, url, pinned FROM tabs WHERE profile_id=? ORDER BY sort_order",
+                "SELECT id, space_id, title, url, pinned FROM tabs WHERE profile_id=? ORDER BY sort_order",
             )
             .map_err(|e| e.to_string())?;
 
@@ -243,9 +272,10 @@ impl StoreInner {
             .query_map(rusqlite::params![&self.active_profile_id], |r| {
                 Ok(serde_json::json!({
                     "id": r.get::<_, String>(0)?,
-                    "title": r.get::<_, String>(1)?,
-                    "url": r.get::<_, String>(2)?,
-                    "pinned": r.get::<_, bool>(3)?,
+                    "space_id": r.get::<_, String>(1)?,
+                    "title": r.get::<_, String>(2)?,
+                    "url": r.get::<_, String>(3)?,
+                    "pinned": r.get::<_, bool>(4)?,
                 }))
             })
             .map_err(|e| e.to_string())?;
@@ -304,6 +334,10 @@ impl StoreState {
             .lock()
             .unwrap()
             .save_workspace_snapshot(space_id, tabs_json)
+    }
+
+    pub fn sync_spaces_snapshot(&self, spaces_json: &str) -> Result<(), String> {
+        self.0.lock().unwrap().save_spaces_snapshot(spaces_json)
     }
 
     pub fn load_workspace_snapshot(
@@ -1240,8 +1274,10 @@ mod tests {
             .expect("save failed");
         let (spaces, loaded_tabs) = store.load_workspace_snapshot().expect("load failed");
         assert_eq!(spaces.len(), 0);
-        assert_eq!(loaded_tabs.len(), 1);
+        assert_eq!(loaded_tabs.len(), 2, "pinned tabs must be persisted too");
         assert_eq!(loaded_tabs[0]["title"], "Tab 1");
+        assert_eq!(loaded_tabs[1]["pinned"], true);
+        assert_eq!(loaded_tabs[0]["space_id"], "space-personal");
     }
 
     #[test]

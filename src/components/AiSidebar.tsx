@@ -4,13 +4,18 @@ import type { BrowserSnapshot } from "../types/browser";
 import type { AiProviderInfo, UiChatMessage, QuickAction } from "../types/ai";
 import { Sparkles, X, Send, Key, Trash2, Copy, ChevronDown, ChevronUp, Bot, Settings } from "lucide-react";
 import type { DragRegionStyle } from "../types/style";
-
-/** `listen` resolves to a function that removes the registered listener. */
-type UnlistenFn = () => void;
+import { listenAiStream } from "../lib/ai-stream";
 
 interface AiSidebarProps {
   snap: BrowserSnapshot | null;
   onClose: () => void;
+}
+
+/** Message/stream ids are generated outside the component so render stays pure. */
+let idSequence = 0;
+function createId(prefix: string): string {
+  idSequence += 1;
+  return `${prefix}-${Date.now().toString(36)}-${idSequence}`;
 }
 
 const QUICK_ACTIONS: QuickAction[] = [
@@ -35,7 +40,7 @@ function renderMarkdown(text: string): React.ReactNode[] {
             <pre className="bg-[var(--bg-tertiary)] rounded-lg p-3 overflow-x-auto text-sm font-mono border border-[var(--border-subtle)]">
               <code>{codeContent}</code>
             </pre>
-            <button onClick={() => navigator.clipboard.writeText(codeContent)} className="absolute top-2 right-2 px-1.5 py-0.5 text-xs bg-[var(--bg-quaternary)] rounded border border-[var(--border-subtle)] hover:bg-[var(--bg-primary)] transition-colors">
+            <button onClick={() => navigator.clipboard.writeText(codeContent)} aria-label="Copy code" className="absolute top-2 right-2 px-1.5 py-0.5 text-xs bg-[var(--bg-quaternary)] rounded border border-[var(--border-subtle)] hover:bg-[var(--bg-primary)] transition-colors">
               <Copy size={12} />
             </button>
           </div>
@@ -75,9 +80,10 @@ export function AiSidebar({ snap, onClose }: AiSidebarProps) {
   const [messages, setMessages] = useState<UiChatMessage[]>([]);
   const [inputText, setInputText] = useState("");
   const [isStreaming, setIsStreaming] = useState(false);
-  const [_streamingRequestId, setStreamingRequestId] = useState("");
+  const [streamingRequestId, setStreamingRequestId] = useState("");
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const streamUnlistenRef = useRef<(() => void) | null>(null);
 
   // Load providers on mount.
   useEffect(() => {
@@ -86,18 +92,22 @@ export function AiSidebar({ snap, onClose }: AiSidebarProps) {
         const data = r as AiProviderInfo[];
         setProviders(data);
         const def = data.find((p) => p.id === "lmstudio") || data[0];
-        if (def) setSelectedModel(def.default_model);
+        if (def) {
+          setSelectedProviderId(def.id);
+          setSelectedModel(def.default_model);
+        }
       })
       .catch(console.error);
   }, []);
 
-  // Load models for selected provider.
+  // Load models for the selected provider.
   useEffect(() => {
     const loadModels = async () => {
       try {
         const r = await invoke<string[]>("list_provider_models", { providerId: selectedProviderId, baseUrlOverride: baseUrlOverride || null });
-        setModels(r as string[]);
-        if ((r as string[]).length > 0) setSelectedModel((prev) => prev || (r as string[])[0]);
+        const list = r as string[];
+        setModels(list);
+        if (list.length > 0) setSelectedModel((prev) => prev || list[0]);
       } catch {
         const prov = providers.find((p) => p.id === selectedProviderId);
         setModels(prov ? [prov.default_model] : []);
@@ -106,21 +116,28 @@ export function AiSidebar({ snap, onClose }: AiSidebarProps) {
     loadModels();
   }, [selectedProviderId, baseUrlOverride, providers]);
 
-  // Tauri event listeners for streaming.
+  // The command palette can hand the current page to the assistant.
   useEffect(() => {
-    let mounted = true;
-    const setupListeners = async () => {
-      try {
-        const chunkUnlisten = await invoke<UnlistenFn | null>("listen", { event: "ai-stream-chunk" });
-        if (!chunkUnlisten || !mounted) return;
-
-        // Tauri v2 listen returns an unlisten function.
-        // We need to capture the listener callback differently.
-      } catch { /* streaming listeners are best-effort; the request itself still runs */ }
+    const handler = (event: Event) => {
+      const detail = (event as CustomEvent<{ url: string; title: string }>).detail;
+      setAttachContext(true);
+      setInputText(`Summarize this page: ${detail?.title ?? "current page"}`);
+      inputRef.current?.focus();
     };
-    setupListeners();
-    return () => { mounted = false; };
+    window.addEventListener("parikaram-ai-ask-page", handler);
+    return () => window.removeEventListener("parikaram-ai-ask-page", handler);
   }, []);
+
+  // Drop the stream listener if the sidebar closes mid-stream.
+  useEffect(() => () => {
+    streamUnlistenRef.current?.();
+    streamUnlistenRef.current = null;
+  }, []);
+
+  // Follow the transcript as tokens arrive.
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ block: "end" });
+  }, [messages]);
 
   const currentProvider = providers.find((p) => p.id === selectedProviderId) || providers[0];
   const activeTab = snap?.active_tab_id ? snap.tabs.find((t) => t.id === snap.active_tab_id) : null;
@@ -131,71 +148,80 @@ export function AiSidebar({ snap, onClose }: AiSidebarProps) {
   };
 
   const handleSend = async (prompt?: string) => {
-    const text = prompt ?? inputText.trim();
+    const text = (prompt ?? inputText).trim();
     if (!text || isStreaming) return;
+
     setInputText("");
+    const userId = createId("msg-user");
+    const assistantId = createId("msg-assistant");
 
-    const userId = `msg-${Date.now()}`;
-    setMessages((prev) => [...prev, { id: userId, role: "user", content: text }]);
+    // Only completed turns become history; the new prompt is appended below.
+    const history = messages
+      .filter((m) => !m.streaming && !m.error)
+      .map((m) => ({ role: m.role, content: m.content }));
 
-    const assistantId = `msg-${Date.now() + 1}`;
     setMessages((prev) => [
       ...prev,
-      { id: assistantId, role: "assistant", content: "", streaming: true },
+      { id: userId, role: "user", content: text },
+      { id: assistantId, role: "assistant", content: "", streaming: true, providerName: currentProvider?.name, model: selectedModel },
     ]);
-
     setIsStreaming(true);
-    const requestId = `stream-${Date.now()}`;
+
+    const requestId = createId("stream");
     setStreamingRequestId(requestId);
 
-    // Build messages for the API.
-    const apiMessages: Array<{ role: string; content: string }> = [];
-    const pageCtx = getPageContext();
-    if (pageCtx) {
-      apiMessages.push({ role: "system", content: `You are Parikaram AI, a helpful assistant embedded in the Parikaram browser.\n\n${pageCtx}` });
-    }
-    // Add conversation history.
-    for (const m of messages) {
-      if (!m.streaming) {
-        apiMessages.push({ role: m.role, content: m.content });
-      }
-    }
+    // Subscribe before invoking so no early token is lost.
+    streamUnlistenRef.current?.();
+    const unlisten = await listenAiStream(requestId, {
+      onChunk: (delta) => {
+        setMessages((prev) => prev.map((m) => (m.id === assistantId ? { ...m, content: m.content + delta } : m)));
+      },
+      onDone: (fullText) => {
+        setMessages((prev) => prev.map((m) => (m.id === assistantId ? { ...m, content: fullText || m.content, streaming: false } : m)));
+        setIsStreaming(false);
+        setStreamingRequestId("");
+        streamUnlistenRef.current = null;
+      },
+      onError: (message) => {
+        setMessages((prev) => prev.map((m) => (m.id === assistantId ? { ...m, streaming: false, error: message, content: m.content || `Error: ${message}` } : m)));
+        setIsStreaming(false);
+        setStreamingRequestId("");
+        streamUnlistenRef.current = null;
+      },
+    });
+    streamUnlistenRef.current = unlisten;
 
     try {
       await invoke("stream_ai_chat", {
-        requestId,
-        providerId: selectedProviderId,
-        model: selectedModel,
-        baseUrlOverride: baseUrlOverride || null,
-        messages: apiMessages,
-        pageContext: pageCtx,
-        temperature: 0.7,
+        req: {
+          request_id: requestId,
+          provider_id: selectedProviderId,
+          model: selectedModel,
+          base_url_override: baseUrlOverride.trim() || null,
+          messages: [...history, { role: "user", content: text }],
+          page_context: getPageContext(),
+          temperature: 0.7,
+        },
       });
     } catch (e) {
-      setMessages((prev) => prev.map((m) => m.id === assistantId ? { ...m, streaming: false, content: `Error: ${String(e)}`, error: String(e) } : m));
+      unlisten();
+      streamUnlistenRef.current = null;
+      const message = String(e);
+      setMessages((prev) => prev.map((m) => (m.id === assistantId ? { ...m, streaming: false, error: message, content: `Error: ${message}` } : m)));
       setIsStreaming(false);
+      setStreamingRequestId("");
     }
-
-    // Listen for stream events.
-    const listenForEvents = async () => {
-      try {
-        const chunkUnlisten = await invoke<UnlistenFn | null>("listen", { event: "ai-stream-chunk" });
-        if (!chunkUnlisten) return;
-        await invoke<UnlistenFn | null>("listen", { event: "ai-stream-done" });
-        await invoke<UnlistenFn | null>("listen", { event: "ai-stream-error" });
-
-        // Note: In production, use @tauri-apps/api/event's listen() directly.
-        // Here we rely on the Tauri core API which requires a different pattern.
-      } catch { /* streaming listeners are best-effort; the request itself still runs */ }
-    };
-    listenForEvents();
   };
 
   const handleStop = async () => {
-    if (_streamingRequestId) {
-      await invoke("cancel_ai_stream", { requestId: _streamingRequestId }).catch(console.error);
-      setIsStreaming(false);
-      setMessages((prev) => prev.map((m) => m.streaming ? { ...m, streaming: false } : m));
+    const requestId = streamingRequestId;
+    streamUnlistenRef.current?.();
+    streamUnlistenRef.current = null;
+    setMessages((prev) => prev.map((m) => (m.streaming ? { ...m, streaming: false } : m)));
+    setIsStreaming(false);
+    setStreamingRequestId("");
+    if (requestId) {
+      await invoke("cancel_ai_stream", { requestId }).catch(console.error);
     }
   };
 
@@ -208,21 +234,21 @@ export function AiSidebar({ snap, onClose }: AiSidebarProps) {
     if (!apiKeyInput.trim()) return;
     await invoke("set_provider_api_key", { providerId: selectedProviderId, apiKey: apiKeyInput }).catch(console.error);
     setApiKeyInput("");
-    const updated = await invoke<AiProviderInfo[]>("list_ai_providers").catch(() => []);
+    const updated = await invoke<AiProviderInfo[]>("list_ai_providers").catch(() => [] as AiProviderInfo[]);
     if (updated.length) setProviders(updated as AiProviderInfo[]);
   };
 
   const handleDeleteKey = async () => {
     await invoke("delete_provider_api_key", { providerId: selectedProviderId }).catch(console.error);
-    const updated = await invoke<AiProviderInfo[]>("list_ai_providers").catch(() => []);
+    const updated = await invoke<AiProviderInfo[]>("list_ai_providers").catch(() => [] as AiProviderInfo[]);
     if (updated.length) setProviders(updated as AiProviderInfo[]);
   };
 
-  // Quick send on Enter.
+  // Enter sends, Shift+Enter inserts a newline.
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
-      handleSend();
+      void handleSend();
     }
   };
 
@@ -231,21 +257,26 @@ export function AiSidebar({ snap, onClose }: AiSidebarProps) {
       {/* Header */}
       <div className="flex items-center justify-between px-4 py-3 border-b border-[var(--border-subtle)]" style={{ WebkitAppRegion: "no-drag" } as DragRegionStyle}>
         <div className="flex items-center gap-2">
-          <Sparkles size={18} className="text-violet-400" />
+          <Sparkles size={18} className="text-violet-400" aria-hidden="true" />
           <span className="font-semibold text-sm">Parikaram AI</span>
           <kbd className="px-1.5 py-0.5 text-[10px] bg-[var(--bg-quaternary)] rounded border border-[var(--border-subtle)] font-mono opacity-60">Ctrl+E</kbd>
         </div>
         <div className="flex items-center gap-1">
-          <button onClick={handleClear} title="Clear conversation" className="p-1.5 hover:bg-[var(--bg-quaternary)] rounded transition-colors"><Trash2 size={14} /></button>
-          <button onClick={onClose} title="Close sidebar" className="p-1.5 hover:bg-[var(--bg-quaternary)] rounded transition-colors"><X size={14} /></button>
+          <button onClick={handleClear} aria-label="Clear conversation" title="Clear conversation" className="p-1.5 hover:bg-[var(--bg-quaternary)] rounded transition-colors"><Trash2 size={14} /></button>
+          <button onClick={onClose} aria-label="Close AI sidebar" title="Close sidebar" className="p-1.5 hover:bg-[var(--bg-quaternary)] rounded transition-colors"><X size={14} /></button>
         </div>
       </div>
 
       {/* Provider & Model Controls */}
       <div className="px-3 py-2 border-b border-[var(--border-subtle)] space-y-2">
         <div className="flex items-center gap-2">
-          <label className="text-xs text-[var(--text-muted)] w-14 shrink-0">Provider</label>
-          <select value={selectedProviderId} onChange={(e) => setSelectedProviderId(e.target.value)} className="flex-1 bg-[var(--bg-primary)] border border-[var(--border-subtle)] rounded px-2 py-1 text-xs focus:outline-none focus:border-violet-500">
+          <label htmlFor="ai-provider" className="text-xs text-[var(--text-muted)] w-14 shrink-0">Provider</label>
+          <select
+            id="ai-provider"
+            value={selectedProviderId}
+            onChange={(e) => { setSelectedProviderId(e.target.value); setSelectedModel(""); }}
+            className="flex-1 bg-[var(--bg-primary)] border border-[var(--border-subtle)] rounded px-2 py-1 text-xs focus:outline-none focus:border-violet-500"
+          >
             {providers.map((p) => (
               <option key={p.id} value={p.id}>{p.name}{p.requires_key && !p.has_key ? " 🔑" : ""}</option>
             ))}
@@ -253,14 +284,14 @@ export function AiSidebar({ snap, onClose }: AiSidebarProps) {
         </div>
 
         <div className="flex items-center gap-2">
-          <label className="text-xs text-[var(--text-muted)] w-14 shrink-0">Model</label>
-          <select value={selectedModel} onChange={(e) => setSelectedModel(e.target.value)} className="flex-1 bg-[var(--bg-primary)] border border-[var(--border-subtle)] rounded px-2 py-1 text-xs focus:outline-none focus:border-violet-500">
+          <label htmlFor="ai-model" className="text-xs text-[var(--text-muted)] w-14 shrink-0">Model</label>
+          <select id="ai-model" value={selectedModel} onChange={(e) => setSelectedModel(e.target.value)} className="flex-1 bg-[var(--bg-primary)] border border-[var(--border-subtle)] rounded px-2 py-1 text-xs focus:outline-none focus:border-violet-500">
             {models.map((m) => <option key={m} value={m}>{m}</option>)}
           </select>
         </div>
 
         {/* Connection & API Key Drawer */}
-        <button onClick={() => setShowKeyDrawer(!showKeyDrawer)} className="flex items-center gap-1 text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)] transition-colors">
+        <button onClick={() => setShowKeyDrawer(!showKeyDrawer)} aria-expanded={showKeyDrawer} className="flex items-center gap-1 text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)] transition-colors">
           {showKeyDrawer ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
           <Settings size={12} />
           Connection & API Key
@@ -268,20 +299,20 @@ export function AiSidebar({ snap, onClose }: AiSidebarProps) {
 
         {showKeyDrawer && (
           <div className="space-y-2 pt-1">
-            <label className="text-xs text-[var(--text-muted)]">Base URL Override</label>
-            <input type="text" value={baseUrlOverride} onChange={(e) => setBaseUrlOverride(e.target.value)} placeholder={`Default: ${currentProvider?.base_url}`} className="w-full bg-[var(--bg-primary)] border border-[var(--border-subtle)] rounded px-2 py-1 text-xs focus:outline-none focus:border-violet-500" />
+            <label htmlFor="ai-base-url" className="text-xs text-[var(--text-muted)]">Base URL Override</label>
+            <input id="ai-base-url" type="text" value={baseUrlOverride} onChange={(e) => setBaseUrlOverride(e.target.value)} placeholder={`Default: ${currentProvider?.base_url ?? ""}`} className="w-full bg-[var(--bg-primary)] border border-[var(--border-subtle)] rounded px-2 py-1 text-xs focus:outline-none focus:border-violet-500" />
 
             {currentProvider?.requires_key && (
               <div>
                 {!currentProvider.has_key ? (
                   <>
-                    <label className="text-xs text-[var(--text-muted)]">API Key</label>
-                    <input type="password" value={apiKeyInput} onChange={(e) => setApiKeyInput(e.target.value)} placeholder="Enter API key..." className="w-full bg-[var(--bg-primary)] border border-[var(--border-subtle)] rounded px-2 py-1 text-xs focus:outline-none focus:border-violet-500" />
+                    <label htmlFor="ai-api-key" className="text-xs text-[var(--text-muted)]">API Key</label>
+                    <input id="ai-api-key" type="password" value={apiKeyInput} onChange={(e) => setApiKeyInput(e.target.value)} placeholder="Enter API key..." className="w-full bg-[var(--bg-primary)] border border-[var(--border-subtle)] rounded px-2 py-1 text-xs focus:outline-none focus:border-violet-500" />
                     <button onClick={handleSaveKey} className="mt-1 px-3 py-1 text-xs bg-violet-600 hover:bg-violet-700 rounded transition-colors">Save to OS Keychain</button>
                   </>
                 ) : (
                   <div className="flex items-center gap-2">
-                    <Key size={12} className="text-green-400" />
+                    <Key size={12} className="text-green-400" aria-hidden="true" />
                     <span className="text-xs text-green-400">Key stored in OS Keychain</span>
                     <button onClick={handleDeleteKey} className="ml-auto text-xs text-red-400 hover:text-red-300">Remove</button>
                   </div>
@@ -294,8 +325,8 @@ export function AiSidebar({ snap, onClose }: AiSidebarProps) {
 
       {/* Active-Tab Context Pill */}
       <div className="px-3 py-1.5 border-b border-[var(--border-subtle)]">
-        <button onClick={() => setAttachContext(!attachContext)} className={`flex items-center gap-2 px-2.5 py-1 rounded-full text-xs transition-colors ${attachContext ? "bg-violet-600/20 text-violet-300 border border-violet-500/40" : "bg-[var(--bg-quaternary)] text-[var(--text-muted)] border border-transparent hover:border-[var(--border-subtle)]"}`}>
-          <Bot size={12} />
+        <button onClick={() => setAttachContext(!attachContext)} aria-pressed={attachContext} className={`flex items-center gap-2 px-2.5 py-1 rounded-full text-xs transition-colors ${attachContext ? "bg-violet-600/20 text-violet-300 border border-violet-500/40" : "bg-[var(--bg-quaternary)] text-[var(--text-muted)] border border-transparent hover:border-[var(--border-subtle)]"}`}>
+          <Bot size={12} aria-hidden="true" />
           {attachContext && activeTab ? `Attach: ${activeTab.title.slice(0, 30)}${activeTab.title.length > 30 ? "..." : ""}` : "Attach Page Context"}
         </button>
       </div>
@@ -315,19 +346,17 @@ export function AiSidebar({ snap, onClose }: AiSidebarProps) {
       )}
 
       {/* Streaming Transcript */}
-      <div className="flex-1 overflow-y-auto px-3 py-2 space-y-3 min-h-0">
+      <div className="flex-1 overflow-y-auto px-3 py-2 space-y-3 min-h-0" aria-live="polite">
         {messages.map((msg) => (
           <div key={msg.id} className={`flex ${msg.role === "user" ? "justify-end" : "justify-start"}`}>
             <div className={`max-w-[85%] rounded-lg px-3 py-2 text-sm ${msg.role === "user" ? "bg-violet-600/30 border border-violet-500/30" : msg.error ? "bg-red-900/20 border border-red-500/30 text-red-300" : "bg-[var(--bg-quaternary)] border border-[var(--border-subtle)]"}`}>
               {msg.role === "assistant" && !msg.error ? (
                 <div className="prose prose-invert prose-sm max-w-none">{renderMarkdown(msg.content)}</div>
-              ) : msg.error ? (
-                <p>{msg.content}</p>
               ) : (
                 <p>{msg.content}</p>
               )}
               {msg.streaming && !msg.content && (
-                <span className="inline-block w-2 h-4 bg-violet-400 animate-pulse ml-1" />
+                <span className="inline-block w-2 h-4 bg-violet-400 animate-pulse ml-1" aria-label="Generating" />
               )}
             </div>
           </div>
@@ -343,11 +372,21 @@ export function AiSidebar({ snap, onClose }: AiSidebarProps) {
           </button>
         )}
         <div className="flex items-end gap-2">
-          <textarea ref={inputRef} value={inputText} onChange={(e) => setInputText(e.target.value)} onKeyDown={handleKeyDown} placeholder="Ask Parikaram AI..." rows={1} className={`flex-1 bg-[var(--bg-primary)] border border-[var(--border-subtle)] rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-violet-500 resize-none min-h-[40px]`} style={{ maxHeight: "120px" }} />
+          <textarea
+            ref={inputRef}
+            value={inputText}
+            onChange={(e) => setInputText(e.target.value)}
+            onKeyDown={handleKeyDown}
+            aria-label="Message Parikaram AI"
+            placeholder="Ask Parikaram AI..."
+            rows={1}
+            className="flex-1 bg-[var(--bg-primary)] border border-[var(--border-subtle)] rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-violet-500 resize-none min-h-[40px]"
+            style={{ maxHeight: "120px" }}
+          />
           {isStreaming ? (
-            <button onClick={handleStop} title="Stop streaming" className="p-2 bg-red-600/30 hover:bg-red-600/50 rounded-lg transition-colors shrink-0"><X size={16} /></button>
+            <button onClick={handleStop} aria-label="Stop streaming" title="Stop streaming" className="p-2 bg-red-600/30 hover:bg-red-600/50 rounded-lg transition-colors shrink-0"><X size={16} /></button>
           ) : (
-            <button onClick={() => handleSend()} disabled={!inputText.trim()} title="Send" className={`p-2 rounded-lg transition-colors shrink-0 ${inputText.trim() ? "bg-violet-600 hover:bg-violet-700 text-white" : "bg-[var(--bg-quaternary)] text-[var(--text-muted)] cursor-not-allowed"}`}>
+            <button onClick={() => handleSend()} disabled={!inputText.trim()} aria-label="Send message" title="Send" className={`p-2 rounded-lg transition-colors shrink-0 ${inputText.trim() ? "bg-violet-600 hover:bg-violet-700 text-white" : "bg-[var(--bg-quaternary)] text-[var(--text-muted)] cursor-not-allowed"}`}>
               <Send size={16} />
             </button>
           )}

@@ -3,8 +3,8 @@ import { ChevronLeft, ChevronRight, Plus, Pin, X, SplitSquareHorizontal, Folder,
 import { invoke } from "@tauri-apps/api/core";
 import type { BrowserSnapshot } from "../types/browser";
 import { ProfileSwitcher } from "./ProfileSwitcher";
-
 import type { ProfileRecord } from "../types/store";
+import { getFavicon } from "../lib/url";
 
 interface SidebarProps {
   snap: BrowserSnapshot | null;
@@ -15,13 +15,10 @@ interface SidebarProps {
   activeProfileId?: string;
 }
 
-function getFavicon(url: string): string {
-  try {
-    const hostname = new URL(url).hostname;
-    return `https://www.google.com/s2/favicons?domain=${hostname}&sz=32`;
-  } catch {
-    return "";
-  }
+function TabFavicon({ url }: { url: string }) {
+  const src = getFavicon(url);
+  if (!src) return null;
+  return <img src={src} alt="" className="h-3 w-3 flex-shrink-0 rounded-sm" />;
 }
 
 /* Map icon names from store to Lucide React components */
@@ -101,7 +98,7 @@ export function Sidebar({ snap, onRefresh, collapsed, onToggleCollapse, profiles
                 <input type="text" placeholder="Space name" value={newSpaceName} onChange={(e) => setNewSpaceName(e.target.value)} className="w-full border-b border-white/[0.06] bg-transparent px-2 py-1 text-[11px] outline-none focus:border-indigo-500/60 mb-1.5" />
                 <div className="flex gap-1">
                   <input type="color" value={newSpaceColor} onChange={(e) => setNewSpaceColor(e.target.value)} className="h-6 w-6 cursor-pointer rounded bg-transparent border-0 p-0" title="Accent color" />
-                  <button onClick={handleCreateSpace} className="flex flex-1 items-center justify-center rounded px-2 py-1 text-[11px] font-medium bg-indigo-500/20 text-indigo-400 hover:bg-indigo-500/30 transition-colors">Create</button>
+                  <button onClick={handleCreateSpace} disabled={!newSpaceName.trim()} className="flex flex-1 items-center justify-center rounded px-2 py-1 text-[11px] font-medium bg-indigo-500/20 text-indigo-400 hover:bg-indigo-500/30 transition-colors disabled:opacity-40">Create</button>
                 </div>
               </div>
             )}
@@ -113,11 +110,15 @@ export function Sidebar({ snap, onRefresh, collapsed, onToggleCollapse, profiles
               <span className="text-[9px] font-semibold uppercase tracking-widest text-zinc-600">Pinned</span>
               <div className="mt-1 grid grid-cols-2 gap-1">
                 {pinnedTabs.map((tab) => (
-                  <button key={tab.id} onClick={() => invoke("activate_tab", { tabId: tab.id }).then(onRefresh).catch(console.error)}
-                    className={`flex items-center gap-1 rounded px-1.5 py-1 text-[10px] transition-colors ${tab.is_active ? "border border-indigo-500/20 bg-white/[0.04]" : "border border-transparent hover:bg-white/[0.03]"}`}>
-                    {getFavicon(tab.url) && <img src={getFavicon(tab.url)} alt="" className="h-3 w-3 flex-shrink-0 rounded-sm" />}
-                    <span className="truncate">{tab.title}</span>
-                  </button>
+                  <div key={tab.id} className={`group flex items-center gap-1 rounded px-1.5 py-1 text-[10px] transition-colors ${tab.is_active ? "border border-indigo-500/20 bg-white/[0.04]" : "border border-transparent hover:bg-white/[0.03]"}`}>
+                    <button onClick={() => invoke("activate_tab", { tabId: tab.id }).then(onRefresh).catch(console.error)} className="flex min-w-0 items-center gap-1" title={tab.title}>
+                      <TabFavicon url={tab.url} />
+                      <span className="truncate">{tab.title}</span>
+                    </button>
+                    <button onClick={() => invoke("set_tab_pinned", { tabId: tab.id, pinned: false }).then(onRefresh).catch(console.error)} aria-label={`Unpin ${tab.title}`} title="Unpin tab" className="ml-auto hidden h-4 w-4 flex-shrink-0 items-center justify-center rounded hover:bg-white/10 group-hover:flex">
+                      <Pin size={9} />
+                    </button>
+                  </div>
                 ))}
               </div>
             </div>
@@ -130,14 +131,14 @@ export function Sidebar({ snap, onRefresh, collapsed, onToggleCollapse, profiles
               <div className="mt-1 space-y-0.5">
                 {regularTabs.map((tab) => (
                   <div key={tab.id} className={`group flex items-center gap-1 rounded px-2 py-1 transition-colors ${tab.is_active ? "bg-white/[0.06] border-l-[3px] border-indigo-500" : "border-l-[3px] border-transparent hover:bg-white/[0.03]"}`}>
-                    {getFavicon(tab.url) && <img src={getFavicon(tab.url)} alt="" className="h-3 w-3 flex-shrink-0 rounded-sm" />}
+                    <TabFavicon url={tab.url} />
                     <button onClick={() => invoke("activate_tab", { tabId: tab.id }).then(onRefresh).catch(console.error)} className="flex-1 truncate text-left">
                       <span className={`text-[11px] ${tab.is_active ? "font-medium text-zinc-200" : "text-zinc-600"}`}>{tab.title}</span>
                     </button>
-                    <div className="hidden flex-shrink-0 gap-0.5 group-hover:flex items-center">
-                      <button onClick={() => invoke("set_split_tabs", { secondaryTabId: tab.is_active ? null : tab.id }).then(onRefresh).catch(console.error)} className="flex h-4 w-4 items-center justify-center rounded hover:bg-white/10" title="Split"><SplitSquareHorizontal size={9} /></button>
-                      <button onClick={() => invoke("activate_tab", { tabId: tab.id }).then(onRefresh).catch(console.error)} className="flex h-4 w-4 items-center justify-center rounded hover:bg-white/10" title="Pin"><Pin size={9} /></button>
-                      <button onClick={() => invoke("close_tab", { tabId: tab.id }).then(onRefresh).catch(console.error)} className="flex h-4 w-4 items-center justify-center rounded transition-colors hover:bg-red-500/20 hover:text-red-400"><X size={9} /></button>
+                    <div className="hidden flex-shrink-0 gap-0.5 group-hover:flex focus-within:flex items-center">
+                      <button onClick={() => invoke("set_split_tabs", { secondaryTabId: tab.is_active ? null : tab.id }).then(onRefresh).catch(console.error)} aria-label="Toggle split view for this tab" className="flex h-4 w-4 items-center justify-center rounded hover:bg-white/10" title="Split"><SplitSquareHorizontal size={9} /></button>
+                      <button onClick={() => invoke("set_tab_pinned", { tabId: tab.id, pinned: true }).then(onRefresh).catch(console.error)} aria-label={`Pin ${tab.title}`} className="flex h-4 w-4 items-center justify-center rounded hover:bg-white/10" title="Pin"><Pin size={9} /></button>
+                      <button onClick={() => invoke("close_tab", { tabId: tab.id }).then(onRefresh).catch(console.error)} aria-label={`Close ${tab.title}`} className="flex h-4 w-4 items-center justify-center rounded transition-colors hover:bg-red-500/20 hover:text-red-400" title="Close tab"><X size={9} /></button>
                     </div>
                   </div>
                 ))}
@@ -164,7 +165,6 @@ export function Sidebar({ snap, onRefresh, collapsed, onToggleCollapse, profiles
             const name = `Profile ${profiles.length + 1}`;
             invoke("create_profile", { name, accentColor: "#6366f1" }).then(() => onRefresh()).catch(console.error);
           }}
-          onPopoverOpenChange={(open) => invoke("set_overlay_hidden", { hidden: open }).catch(console.error)}
         />
       )}
 

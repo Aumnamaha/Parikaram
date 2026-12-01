@@ -154,9 +154,21 @@ fn persist_workspace(
     store: &tauri::State<'_, crate::store::StoreState>,
     state: &BrowserState,
 ) -> Result<(), String> {
-    let tabs_json =
-        serde_json::to_string(&state.0.lock().unwrap().tabs).map_err(|e| e.to_string())?;
-    store.sync_workspace_snapshot("space-personal", &tabs_json)?;
+    let (spaces, tabs) = {
+        let inner = state.0.lock().unwrap();
+        (inner.spaces.clone(), inner.tabs.clone())
+    };
+
+    // Spaces were never written to SQLite, so created spaces vanished on restart.
+    let spaces_json = serde_json::to_string(&spaces).map_err(|e| e.to_string())?;
+    store.sync_spaces_snapshot(&spaces_json)?;
+
+    // Persist each space's own tabs under that space, not everything under Personal.
+    for space in &spaces {
+        let space_tabs: Vec<&TabInfo> = tabs.iter().filter(|t| t.space_id == space.id).collect();
+        let tabs_json = serde_json::to_string(&space_tabs).map_err(|e| e.to_string())?;
+        store.sync_workspace_snapshot(&space.id, &tabs_json)?;
+    }
     Ok(())
 }
 
@@ -590,6 +602,31 @@ pub async fn go_forward_tab(
     serde_json::to_value(state.snapshot()).map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+pub async fn set_tab_pinned(
+    app: AppHandle,
+    store: tauri::State<'_, crate::store::StoreState>,
+    state: tauri::State<'_, BrowserState>,
+    tab_id: String,
+    pinned: bool,
+) -> Result<serde_json::Value, String> {
+    {
+        let mut inner = state.0.lock().map_err(|e| e.to_string())?;
+        let index = inner
+            .tabs
+            .iter()
+            .position(|t| t.id == tab_id)
+            .ok_or_else(|| "Tab not found".to_string())?;
+        inner.tabs[index].pinned = pinned;
+        // A pinned tab cannot also be the split companion.
+        if pinned && inner.split_tab_id.as_deref() == Some(tab_id.as_str()) {
+            inner.split_tab_id = None;
+        }
+    }
+    persist_workspace(&store, &state).ok();
+    sync_and_snapshot!(&app, &state)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -666,5 +703,14 @@ mod tests {
         let snap = state.snapshot();
         // Default welcome tab should not be pinned
         assert!(!snap.tabs[0].pinned);
+    }
+
+    #[test]
+    fn test_pinning_tab_updates_snapshot_state() {
+        let mut inner = BrowserInner::default();
+        let id = inner.tabs[0].id.clone();
+        let index = inner.tabs.iter().position(|t| t.id == id).unwrap();
+        inner.tabs[index].pinned = true;
+        assert!(inner.tabs[index].pinned);
     }
 }

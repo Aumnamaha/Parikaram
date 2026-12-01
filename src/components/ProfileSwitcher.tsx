@@ -9,7 +9,6 @@ interface ProfileSwitcherProps {
   activeProfileId: string;
   onSwitch: (profileId: string) => void;
   onCreateNew: () => void;
-  onPopoverOpenChange: (open: boolean) => void;
 }
 
 export function ProfileSwitcher({
@@ -17,7 +16,6 @@ export function ProfileSwitcher({
   activeProfileId,
   onSwitch,
   onCreateNew,
-  onPopoverOpenChange,
 }: ProfileSwitcherProps) {
   const [isOpen, setIsOpen] = useState(false);
   const [showCreate, setShowCreate] = useState(false);
@@ -40,7 +38,7 @@ export function ProfileSwitcher({
   const handleCreate = async () => {
     if (!newName.trim()) return;
     await invoke("create_profile", { name: newName.trim(), accentColor: "#6366f1" })
-      .then(() => { setNewName(""); setShowCreate(false); onPopoverOpenChange(false); })
+      .then(() => { setNewName(""); setShowCreate(false); })
       .catch(console.error);
   };
 
@@ -48,14 +46,16 @@ export function ProfileSwitcher({
     setIsOpen(false);
     setShowCreate(false);
     await invoke("switch_profile", { profileId })
-      .then(() => { onSwitch(profileId); onPopoverOpenChange(false); })
+      .then(() => { onSwitch(profileId); })
       .catch(console.error);
   };
 
   return (
     <div ref={dropdownRef} className="relative">
       <button
-        onClick={() => { setIsOpen((p) => !p); onPopoverOpenChange(!isOpen); }}
+        onClick={() => setIsOpen((p) => !p)}
+        aria-expanded={isOpen}
+        aria-haspopup="menu"
         className="w-full flex items-center gap-2 px-3 py-2 rounded-lg hover:bg-white/5 transition-colors"
         style={{ WebkitAppRegion: "no-drag" } as DragRegionStyle}
       >
@@ -109,7 +109,7 @@ export function ProfileSwitcher({
             </div>
           )}
 
-          <button onClick={() => { onCreateNew(); onPopoverOpenChange(false); }} className="w-full flex items-center gap-2 px-3 py-1.5 text-[10px] opacity-40 hover:opacity-70 transition-opacity border-t border-[var(--border-subtle)]">
+          <button onClick={() => onCreateNew()} className="w-full flex items-center gap-2 px-3 py-1.5 text-[10px] opacity-40 hover:opacity-70 transition-opacity border-t border-[var(--border-subtle)]">
             <UserPlus size={10} /> Quick create profile
           </button>
         </div>

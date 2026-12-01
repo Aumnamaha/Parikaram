@@ -3,15 +3,12 @@ import { invoke } from "@tauri-apps/api/core";
 import type { BookmarkEntry } from "../types/store";
 import type { BrowserSnapshot } from "../types/browser";
 import type { DragRegionStyle } from "../types/style";
+import { getHost } from "../lib/url";
 
 interface BookmarksBarProps {
   bookmarks: BookmarkEntry[];
   snap: BrowserSnapshot | null;
   onRefresh: () => void;
-}
-
-function getHost(url: string): string {
-  try { return new URL(url).hostname.replace(/^www\./, ""); } catch { return url.slice(0, 30); }
 }
 
 export function BookmarksBar({ bookmarks, snap, onRefresh }: BookmarksBarProps) {
@@ -49,21 +46,27 @@ export function BookmarksBar({ bookmarks, snap, onRefresh }: BookmarksBarProps) 
     <div className="h-8 flex items-center gap-1 px-3 overflow-x-auto bg-[var(--bg-secondary)]/60 border-b border-[var(--border-subtle)] backdrop-blur-sm" style={{ WebkitAppRegion: "no-drag" } as DragRegionStyle}>
       <div className="flex items-center gap-1 flex-1 overflow-x-auto">
         {bookmarks.map((bm) => (
-          <button
+          <div
             key={bm.id}
-            onClick={() => handleNavigate(bm.url)}
             className="group flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] bg-white/5 hover:bg-white/10 transition-colors flex-shrink-0 max-w-[180px]"
           >
-            <Globe size={10} className="opacity-40 flex-shrink-0" />
-            <span className="truncate">{getHost(bm.url)}</span>
-            <X size={10} onClick={(e) => { e.stopPropagation(); handleRemove(bm.id); }}
-              className="opacity-0 group-hover:opacity-60 hover:!opacity-100 flex-shrink-0 cursor-pointer" />
-          </button>
+            <button onClick={() => handleNavigate(bm.url)} className="flex min-w-0 items-center gap-1" title={bm.title || bm.url}>
+              <Globe size={10} className="opacity-40 flex-shrink-0" aria-hidden="true" />
+              <span className="truncate">{getHost(bm.url)}</span>
+            </button>
+            <button
+              onClick={() => handleRemove(bm.id)}
+              aria-label={`Remove bookmark ${bm.title || bm.url}`}
+              className="flex h-4 w-4 flex-shrink-0 items-center justify-center opacity-0 transition-opacity group-hover:opacity-60 hover:!opacity-100 focus:opacity-100"
+            >
+              <X size={10} />
+            </button>
+          </div>
         ))}
       </div>
 
       {activeTab?.url && activeTab.url !== "about:blank" && (
-        <button onClick={handleToggleBookmark} className={`flex-shrink-0 w-6 h-5 flex items-center justify-center rounded transition-colors ${
+        <button onClick={handleToggleBookmark} aria-label={isCurrentPageBookmarked ? "Remove bookmark" : "Bookmark this page"} className={`flex-shrink-0 w-6 h-5 flex items-center justify-center rounded transition-colors ${
           isCurrentPageBookmarked ? "text-yellow-400" : "text-[var(--text-secondary)] hover:text-yellow-400"
         }`} title={isCurrentPageBookmarked ? "Remove bookmark" : "Bookmark this page"}>
           <Star size={13} fill={isCurrentPageBookmarked ? "currentColor" : "none"} />

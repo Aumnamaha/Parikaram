@@ -1,14 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { BrowserSnapshot } from "../types/browser";
-
+import { getHost } from "../lib/url";
 
 interface ViewportHostProps {
   snap: BrowserSnapshot | null;
   onRefresh: () => void;
 }
-
-function getHost(url: string): string { try { return new URL(url).hostname.replace(/^www\./, ""); } catch { return url; } }
 
 const QUICK_LINKS = [
   { label: "Example.com", url: "https://example.com" },
@@ -99,7 +97,7 @@ export function ViewportHost({ snap, onRefresh }: ViewportHostProps) {
 
         {/* Split view close button */}
         {snap?.split_tab_id && (
-          <button onClick={() => invoke("set_split_tabs", { secondaryTabId: null }).then(onRefresh).catch(console.error)} className="absolute right-3 top-2 flex h-6 w-6 items-center justify-center rounded text-zinc-600 hover:bg-white/[0.06]" title="Close split view">
+          <button onClick={() => invoke("set_split_tabs", { secondaryTabId: null }).then(onRefresh).catch(console.error)} aria-label="Close split view" className="absolute right-3 top-2 flex h-6 w-6 items-center justify-center rounded text-zinc-600 hover:bg-white/[0.06]" title="Close split view">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
           </button>
         )}

@@ -7,11 +7,13 @@ import type { DragRegionStyle } from "../types/style";
 interface WorkspaceDrawerProps {
   open: boolean;
   activeTab: DrawerTab;
+  activeTabId?: string | null;
   onClose: () => void;
   onTabChange: (tab: DrawerTab) => void;
+  onRefresh: () => void;
 }
 
-export function WorkspaceDrawer({ open, activeTab, onClose, onTabChange }: WorkspaceDrawerProps) {
+export function WorkspaceDrawer({ open, activeTab, activeTabId, onClose, onTabChange, onRefresh }: WorkspaceDrawerProps) {
   if (!open) return null;
 
   return (
@@ -37,7 +39,7 @@ export function WorkspaceDrawer({ open, activeTab, onClose, onTabChange }: Works
 
       {/* Content */}
       <div className="flex-1 overflow-y-auto">
-        {activeTab === "history" && <HistoryPanel />}
+        {activeTab === "history" && <HistoryPanel activeTabId={activeTabId} onRefresh={onRefresh} />}
         {activeTab === "notes" && <NotesPanel />}
         {activeTab === "tasks" && <TasksPanel />}
       </div>
@@ -46,7 +48,7 @@ export function WorkspaceDrawer({ open, activeTab, onClose, onTabChange }: Works
 }
 
 /* ---- History Panel ---- */
-function HistoryPanel() {
+function HistoryPanel({ activeTabId, onRefresh }: { activeTabId?: string | null; onRefresh: () => void }) {
   const [history, setHistory] = useState<HistoryEntry[]>([]);
   const [query, setQuery] = useState("");
   const [loading, setLoading] = useState(false);
@@ -73,7 +75,11 @@ function HistoryPanel() {
   };
 
   const handleNavigate = async (url: string) => {
-    try { await invoke("navigate_tab", { tabId: "active-placeholder", input: url }); } catch { /* navigation is best-effort */ }
+    try {
+      if (activeTabId) await invoke("navigate_tab", { tabId: activeTabId, input: url });
+      else await invoke("create_tab", { url, pinned: false });
+      onRefresh();
+    } catch (e) { console.error("History navigation failed:", e); }
   };
 
   const clearAll = async () => {
@@ -133,10 +139,13 @@ function NotesPanel() {
   const selectNote = (note: NoteEntry) => { setSelectedId(note.id); setTitle(note.title); setContent(note.content); };
 
   const createNote = async () => {
-    const result = await invoke("upsert_note", { id: null, title: "Untitled", content: "" });
-    setNotes(result as NoteEntry[]);
-    const newNote = (result as NoteEntry[])[0];
-    selectNote(newNote);
+    try {
+      const result = await invoke("upsert_note", { id: null, title: "Untitled", content: "" });
+      const list = result as NoteEntry[];
+      setNotes(list);
+      const created = list[0];
+      if (created) selectNote(created);
+    } catch (e) { console.error("Create note failed:", e); }
   };
 
   const saveNote = async () => {
@@ -155,9 +164,13 @@ function NotesPanel() {
       </button>
 
       {notes.map((n) => (
-        <div key={n.id} onClick={() => selectNote(n)} className={`flex items-center justify-between px-2 py-1.5 rounded-md text-xs cursor-pointer transition-colors ${selectedId === n.id ? "bg-[var(--accent)]/10" : "hover:bg-white/5"}`}>
-          <span className="truncate">{n.title || "Untitled"}</span>
-          <X size={12} onClick={(e) => { e.stopPropagation(); deleteNote(n.id); }} className="opacity-40 hover:!opacity-100 flex-shrink-0 cursor-pointer" />
+        <div key={n.id} className={`flex items-center justify-between gap-1 rounded-md px-2 py-1.5 text-xs transition-colors ${selectedId === n.id ? "bg-[var(--accent)]/10" : "hover:bg-white/5"}`}>
+          <button onClick={() => selectNote(n)} aria-pressed={selectedId === n.id} className="min-w-0 flex-1 truncate text-left">
+            {n.title || "Untitled"}
+          </button>
+          <button onClick={() => deleteNote(n.id)} aria-label={`Delete note ${n.title || "Untitled"}`} className="flex h-4 w-4 flex-shrink-0 items-center justify-center opacity-40 hover:opacity-100 focus:opacity-100">
+            <X size={12} />
+          </button>
         </div>
       ))}
 
@@ -224,14 +237,16 @@ function TasksPanel() {
 
       {tasks.map((t) => (
         <div key={t.id} className={`flex items-center gap-2 p-2 rounded-lg transition-colors ${t.completed ? "opacity-50" : ""}`}>
-          <button onClick={() => toggleTask(t.id)} className={`w-4 h-4 rounded border flex-shrink-0 flex items-center justify-center transition-colors ${t.completed ? "bg-[var(--accent)] border-[var(--accent)]" : "border-[var(--text-secondary)] hover:border-[var(--accent)]"}`}>
+          <button onClick={() => toggleTask(t.id)} aria-pressed={t.completed} aria-label={t.completed ? `Mark ${t.title} incomplete` : `Mark ${t.title} complete`} className={`w-4 h-4 rounded border flex-shrink-0 flex items-center justify-center transition-colors ${t.completed ? "bg-[var(--accent)] border-[var(--accent)]" : "border-[var(--text-secondary)] hover:border-[var(--accent)]"}`}>
             {t.completed && <Check size={10} className="text-white" />}
           </button>
           <div className="min-w-0 flex-1">
             <span className={`text-xs ${t.completed ? "line-through" : ""}`}>{t.title}</span>
             {t.due_label && <span className="text-[9px] text-[var(--text-secondary)] ml-1">{t.due_label}</span>}
           </div>
-          <Trash2 size={12} onClick={() => deleteTask(t.id)} className="opacity-40 hover:!opacity-100 flex-shrink-0 cursor-pointer" />
+          <button onClick={() => deleteTask(t.id)} aria-label={`Delete task ${t.title}`} className="flex h-4 w-4 flex-shrink-0 items-center justify-center opacity-40 hover:opacity-100 focus:opacity-100">
+            <Trash2 size={12} />
+          </button>
         </div>
       ))}
 
