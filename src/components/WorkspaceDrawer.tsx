@@ -1,6 +1,6 @@
 import { useState, useRef, useEffect, useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Search, X, Plus, Trash2, Check, Clock } from "lucide-react";
+import { Search, X, Plus, Trash2, Check, Clock, CheckCircle2, StickyNote } from "lucide-react";
 import type { HistoryEntry, NoteEntry, TaskEntry, DrawerTab } from "../types/store";
 import type { DragRegionStyle } from "../types/style";
 
@@ -13,31 +13,48 @@ interface WorkspaceDrawerProps {
   onRefresh: () => void;
 }
 
+const TABS: { id: DrawerTab; label: string; icon: React.ComponentType<{ size?: number }> }[] = [
+  { id: "history", label: "History", icon: Clock },
+  { id: "notes", label: "Notes", icon: StickyNote },
+  { id: "tasks", label: "Tasks", icon: CheckCircle2 },
+];
+
 export function WorkspaceDrawer({ open, activeTab, activeTabId, onClose, onTabChange, onRefresh }: WorkspaceDrawerProps) {
   if (!open) return null;
 
   return (
-    <div className="w-80 flex-shrink-0 border-l border-[var(--border-subtle)] bg-[var(--bg-secondary)] flex flex-col overflow-hidden" style={{ WebkitAppRegion: "no-drag" } as DragRegionStyle}>
-      {/* Header with tabs */}
-      <div className="flex items-center gap-1 px-2 py-2 border-b border-[var(--border-subtle)]">
-        {(["history", "notes", "tasks"] as DrawerTab[]).map((tab) => (
-          <button
-            key={tab}
-            onClick={() => onTabChange(tab)}
-            className={`px-3 py-1 text-xs font-medium rounded-md transition-colors capitalize ${
-              activeTab === tab ? "bg-[var(--accent)]/20 text-[var(--accent)]" : "text-[var(--text-secondary)] hover:bg-white/5"
-            }`}
-          >
-            {tab}
-          </button>
-        ))}
-        <div className="flex-1" />
-        <button onClick={onClose} className="w-6 h-6 flex items-center justify-center rounded hover:bg-white/5 transition-colors">
-          <X size={14} />
+    <div
+      className="animate-fade flex w-[320px] flex-shrink-0 flex-col overflow-hidden border-l border-[var(--stroke)] bg-[var(--glass-strong)] backdrop-blur-2xl"
+      style={{ WebkitAppRegion: "no-drag" } as DragRegionStyle}
+    >
+      <div className="flex items-center justify-between gap-1 border-b border-[var(--stroke-soft)] px-2.5 py-2">
+        <div className="flex items-center gap-0.5" role="tablist" aria-label="Workspace panels">
+          {TABS.map((tab) => {
+            const Icon = tab.icon;
+            const selected = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                role="tab"
+                aria-selected={selected}
+                onClick={() => onTabChange(tab.id)}
+                className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] transition-colors duration-200 ${
+                  selected
+                    ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                    : "text-[var(--text-secondary)] hover:bg-[var(--glass-quiet)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                <Icon size={12} />
+                {tab.label}
+              </button>
+            );
+          })}
+        </div>
+        <button onClick={onClose} aria-label="Close workspace drawer" title="Close" className="icon-btn h-6 min-w-6">
+          <X size={13} />
         </button>
       </div>
 
-      {/* Content */}
       <div className="flex-1 overflow-y-auto">
         {activeTab === "history" && <HistoryPanel activeTabId={activeTabId} onRefresh={onRefresh} />}
         {activeTab === "notes" && <NotesPanel />}
@@ -60,16 +77,24 @@ function HistoryPanel({ activeTabId, onRefresh }: { activeTabId?: string | null;
       .catch((e) => console.error("Failed to load history:", e));
   }, []);
 
-  useEffect(() => { loadHistory(); }, [loadHistory]);
+  useEffect(() => {
+    loadHistory();
+  }, [loadHistory]);
+
+  useEffect(() => () => {
+    if (timerRef.current !== null) clearTimeout(timerRef.current);
+  }, []);
 
   const search = async (q: string) => {
-    if (timerRef.current) clearTimeout(timerRef.current);
+    if (timerRef.current !== null) clearTimeout(timerRef.current);
     timerRef.current = setTimeout(async () => {
       setLoading(true);
       try {
         const result = await invoke("search_history", { query: q, limit: 50 });
         setHistory(result as HistoryEntry[]);
-      } catch (e) { console.error("Search failed:", e); }
+      } catch (e) {
+        console.error("Search failed:", e);
+      }
       setLoading(false);
     }, 150);
   };
@@ -79,7 +104,9 @@ function HistoryPanel({ activeTabId, onRefresh }: { activeTabId?: string | null;
       if (activeTabId) await invoke("navigate_tab", { tabId: activeTabId, input: url });
       else await invoke("create_tab", { url, pinned: false });
       onRefresh();
-    } catch (e) { console.error("History navigation failed:", e); }
+    } catch (e) {
+      console.error("History navigation failed:", e);
+    }
   };
 
   const clearAll = async () => {
@@ -87,35 +114,53 @@ function HistoryPanel({ activeTabId, onRefresh }: { activeTabId?: string | null;
   };
 
   return (
-    <div className="p-3 space-y-2">
+    <div className="space-y-2 p-3">
       <div className="flex items-center gap-1.5">
         <div className="relative flex-1">
-          <Search size={14} className="absolute left-2 top-1/2 -translate-y-1/2 text-[var(--text-secondary)]" />
-          <input value={query} onChange={(e) => { setQuery(e.target.value); search(e.target.value); }}
-            placeholder="Search history..."
-            className="w-full pl-7 pr-2 py-1.5 text-xs bg-[var(--bg-primary)] border border-[var(--border-subtle)] rounded-md outline-none focus:border-[var(--accent)]" />
+          <Search size={12} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--text-muted)]" />
+          <input
+            value={query}
+            onChange={(e) => {
+              setQuery(e.target.value);
+              search(e.target.value);
+            }}
+            placeholder="Search history…"
+            aria-label="Search history"
+            className="field mono py-1.5 pl-7 text-[11px]"
+          />
         </div>
-        <button onClick={clearAll} className="px-2 py-1.5 text-[10px] bg-red-500/10 text-red-400 rounded-md hover:bg-red-500/20 transition-colors">Clear</button>
+        <button
+          onClick={clearAll}
+          className="rounded-lg border border-rose-500/25 bg-rose-500/10 px-2 py-1.5 text-[10px] text-rose-300 transition-colors hover:bg-rose-500/20"
+        >
+          Clear
+        </button>
       </div>
 
-      {loading && <div className="text-xs text-[var(--text-secondary)] py-4 text-center">Searching...</div>}
+      {loading && <div className="py-4 text-center text-[11px] text-[var(--text-muted)]">Searching…</div>}
 
-      {!loading && history.map((h) => (
-        <button key={h.id} onClick={() => handleNavigate(h.url)}
-          className="w-full flex items-start gap-2 p-2 rounded-lg hover:bg-white/5 transition-colors text-left">
-          <div className="flex-shrink-0 w-6 h-6 rounded bg-[var(--accent)]/10 flex items-center justify-center mt-0.5">
-            <Clock size={12} className="text-[var(--accent)]" />
-          </div>
-          <div className="min-w-0 flex-1">
-            <div className="text-xs font-medium truncate">{h.title}</div>
-            <div className="text-[10px] text-[var(--text-secondary)] truncate">{h.url}</div>
-          </div>
-          <span className="flex-shrink-0 text-[9px] bg-white/5 px-1.5 py-0.5 rounded-full mt-0.5">{h.visit_count}v</span>
-        </button>
-      ))}
+      {!loading &&
+        history.map((h) => (
+          <button
+            key={h.id}
+            onClick={() => handleNavigate(h.url)}
+            className="flex w-full items-start gap-2 rounded-lg px-2 py-1.5 text-left transition-colors duration-200 hover:bg-[var(--glass-quiet)]"
+          >
+            <span className="mt-0.5 flex h-5 w-5 flex-shrink-0 items-center justify-center rounded-md bg-[var(--accent-soft)]">
+              <Clock size={10} className="text-[var(--accent)]" />
+            </span>
+            <span className="min-w-0 flex-1">
+              <span className="block truncate text-[11.5px] text-[var(--text-primary)]">{h.title || h.url}</span>
+              <span className="mono block truncate text-[9px] text-[var(--text-muted)]">{h.url}</span>
+            </span>
+            <span className="mono mt-0.5 flex-shrink-0 rounded-full bg-[var(--glass-quiet)] px-1.5 py-0.5 text-[8.5px] text-[var(--text-muted)]">
+              {h.visit_count}v
+            </span>
+          </button>
+        ))}
 
       {!loading && history.length === 0 && (
-        <div className="text-xs text-[var(--text-secondary)] py-8 text-center">No history yet</div>
+        <div className="py-8 text-center text-[11px] text-[var(--text-muted)]">No history yet</div>
       )}
     </div>
   );
@@ -134,9 +179,15 @@ function NotesPanel() {
       .catch(console.error);
   }, []);
 
-  useEffect(() => { loadNotes(); }, [loadNotes]);
+  useEffect(() => {
+    loadNotes();
+  }, [loadNotes]);
 
-  const selectNote = (note: NoteEntry) => { setSelectedId(note.id); setTitle(note.title); setContent(note.content); };
+  const selectNote = (note: NoteEntry) => {
+    setSelectedId(note.id);
+    setTitle(note.title);
+    setContent(note.content);
+  };
 
   const createNote = async () => {
     try {
@@ -145,7 +196,9 @@ function NotesPanel() {
       setNotes(list);
       const created = list[0];
       if (created) selectNote(created);
-    } catch (e) { console.error("Create note failed:", e); }
+    } catch (e) {
+      console.error("Create note failed:", e);
+    }
   };
 
   const saveNote = async () => {
@@ -154,38 +207,72 @@ function NotesPanel() {
   };
 
   const deleteNote = async (id: string) => {
-    await invoke("delete_note", { id }).then(() => { setNotes((prev) => prev.filter((n) => n.id !== id)); if (selectedId === id) setSelectedId(null); }).catch(console.error);
+    await invoke("delete_note", { id })
+      .then(() => {
+        setNotes((prev) => prev.filter((n) => n.id !== id));
+        if (selectedId === id) setSelectedId(null);
+      })
+      .catch(console.error);
   };
 
   return (
-    <div className="p-3 space-y-2">
-      <button onClick={createNote} className="w-full flex items-center justify-center gap-1.5 px-2 py-1.5 text-xs bg-[var(--accent)]/10 text-[var(--accent)] rounded-md hover:bg-[var(--accent)]/20 transition-colors border border-[var(--accent)]/20">
-        <Plus size={12} /> New Note
+    <div className="space-y-2 p-3">
+      <button
+        onClick={createNote}
+        className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-[color-mix(in_srgb,var(--accent)_28%,transparent)] bg-[var(--accent-soft)] px-2 py-1.5 text-[11px] text-[var(--accent)] transition-colors hover:brightness-125"
+      >
+        <Plus size={12} /> New note
       </button>
 
       {notes.map((n) => (
-        <div key={n.id} className={`flex items-center justify-between gap-1 rounded-md px-2 py-1.5 text-xs transition-colors ${selectedId === n.id ? "bg-[var(--accent)]/10" : "hover:bg-white/5"}`}>
-          <button onClick={() => selectNote(n)} aria-pressed={selectedId === n.id} className="min-w-0 flex-1 truncate text-left">
+        <div
+          key={n.id}
+          className={`flex items-center justify-between gap-1 rounded-lg px-2 py-1.5 text-[11.5px] transition-colors ${
+            selectedId === n.id ? "bg-[var(--accent-soft)] text-[var(--text-primary)]" : "text-[var(--text-secondary)] hover:bg-[var(--glass-quiet)]"
+          }`}
+        >
+          <button
+            onClick={() => selectNote(n)}
+            aria-pressed={selectedId === n.id}
+            className="min-w-0 flex-1 truncate text-left"
+          >
             {n.title || "Untitled"}
           </button>
-          <button onClick={() => deleteNote(n.id)} aria-label={`Delete note ${n.title || "Untitled"}`} className="flex h-4 w-4 flex-shrink-0 items-center justify-center opacity-40 hover:opacity-100 focus:opacity-100">
-            <X size={12} />
+          <button
+            onClick={() => deleteNote(n.id)}
+            aria-label={`Delete note ${n.title || "Untitled"}`}
+            className="flex h-4 w-4 flex-shrink-0 items-center justify-center opacity-40 hover:opacity-100 focus:opacity-100"
+          >
+            <X size={11} />
           </button>
         </div>
       ))}
 
       {selectedId && (
-        <div className="space-y-2 border-t border-[var(--border-subtle)] pt-2">
-          <input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Note title..."
-            className="w-full px-2 py-1.5 text-xs bg-[var(--bg-primary)] border border-[var(--border-subtle)] rounded-md outline-none focus:border-[var(--accent)]" />
-          <textarea value={content} onChange={(e) => setContent(e.target.value)} rows={8} placeholder="Write your note..."
-            className="w-full px-2 py-1.5 text-xs bg-[var(--bg-primary)] border border-[var(--border-subtle)] rounded-md outline-none focus:border-[var(--accent)] resize-none" />
-          <button onClick={saveNote} className="w-full px-2 py-1.5 text-xs bg-[var(--accent)]/20 text-[var(--accent)] rounded-md hover:bg-[var(--accent)]/30 transition-colors">Save Note</button>
+        <div className="space-y-2 border-t border-[var(--stroke-soft)] pt-2">
+          <input
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+            placeholder="Note title…"
+            aria-label="Note title"
+            className="field text-[11.5px]"
+          />
+          <textarea
+            value={content}
+            onChange={(e) => setContent(e.target.value)}
+            rows={8}
+            placeholder="Write your note…"
+            aria-label="Note content"
+            className="field resize-none text-[11.5px]"
+          />
+          <button onClick={saveNote} className="btn-accent w-full !text-[11px]">
+            Save note
+          </button>
         </div>
       )}
 
       {notes.length === 0 && !selectedId && (
-        <div className="text-xs text-[var(--text-secondary)] py-8 text-center">No notes yet. Create one above.</div>
+        <div className="py-8 text-center text-[11px] text-[var(--text-muted)]">No notes yet. Create one above.</div>
       )}
     </div>
   );
@@ -203,12 +290,15 @@ function TasksPanel() {
       .catch(console.error);
   }, []);
 
-  useEffect(() => { loadTasks(); }, [loadTasks]);
+  useEffect(() => {
+    loadTasks();
+  }, [loadTasks]);
 
   const addTask = async () => {
     if (!newTitle.trim()) return;
     await invoke("upsert_task", { id: null, title: newTitle.trim(), dueLabel: dueLabel || undefined })
-      .then(loadTasks).catch(console.error);
+      .then(loadTasks)
+      .catch(console.error);
     setNewTitle("");
     setDueLabel("");
   };
@@ -222,36 +312,74 @@ function TasksPanel() {
   };
 
   return (
-    <div className="p-3 space-y-2">
+    <div className="space-y-2 p-3">
       <div className="space-y-1.5">
-        <input value={newTitle} onChange={(e) => setNewTitle(e.target.value)} placeholder="Add a task..."
-          onKeyDown={(e) => { if (e.key === "Enter") addTask(); }}
-          className="w-full px-2 py-1.5 text-xs bg-[var(--bg-primary)] border border-[var(--border-subtle)] rounded-md outline-none focus:border-[var(--accent)]" />
+        <input
+          value={newTitle}
+          onChange={(e) => setNewTitle(e.target.value)}
+          placeholder="Add a task…"
+          aria-label="New task"
+          onKeyDown={(e) => {
+            if (e.key === "Enter") void addTask();
+          }}
+          className="field text-[11.5px]"
+        />
         <div className="flex gap-1">
-          <input value={dueLabel} onChange={(e) => setDueLabel(e.target.value)} placeholder="Due label..."
-            onKeyDown={(e) => { if (e.key === "Enter") addTask(); }}
-            className="flex-1 px-2 py-1 text-[10px] bg-[var(--bg-primary)] border border-[var(--border-subtle)] rounded-md outline-none focus:border-[var(--accent)]" />
-          <button onClick={addTask} className="px-2 py-1.5 text-xs bg-[var(--accent)]/20 text-[var(--accent)] rounded-md hover:bg-[var(--accent)]/30 transition-colors">Add</button>
+          <input
+            value={dueLabel}
+            onChange={(e) => setDueLabel(e.target.value)}
+            placeholder="Due label…"
+            aria-label="Due label"
+            onKeyDown={(e) => {
+              if (e.key === "Enter") void addTask();
+            }}
+            className="field mono flex-1 py-1 text-[10px]"
+          />
+          <button onClick={addTask} className="btn-accent px-3 !text-[11px]">
+            Add
+          </button>
         </div>
       </div>
 
       {tasks.map((t) => (
-        <div key={t.id} className={`flex items-center gap-2 p-2 rounded-lg transition-colors ${t.completed ? "opacity-50" : ""}`}>
-          <button onClick={() => toggleTask(t.id)} aria-pressed={t.completed} aria-label={t.completed ? `Mark ${t.title} incomplete` : `Mark ${t.title} complete`} className={`w-4 h-4 rounded border flex-shrink-0 flex items-center justify-center transition-colors ${t.completed ? "bg-[var(--accent)] border-[var(--accent)]" : "border-[var(--text-secondary)] hover:border-[var(--accent)]"}`}>
-            {t.completed && <Check size={10} className="text-white" />}
+        <div
+          key={t.id}
+          className={`flex items-center gap-2 rounded-lg px-1.5 py-1.5 transition-colors hover:bg-[var(--glass-quiet)] ${
+            t.completed ? "opacity-50" : ""
+          }`}
+        >
+          <button
+            onClick={() => toggleTask(t.id)}
+            aria-pressed={t.completed}
+            aria-label={t.completed ? `Mark ${t.title} incomplete` : `Mark ${t.title} complete`}
+            className={`flex h-4 w-4 flex-shrink-0 items-center justify-center rounded-[5px] border transition-colors ${
+              t.completed
+                ? "border-[var(--accent)] bg-[var(--accent)]"
+                : "border-[var(--stroke-strong)] hover:border-[var(--accent)]"
+            }`}
+          >
+            {t.completed && <Check size={9} className="text-[#0b0c14]" />}
           </button>
           <div className="min-w-0 flex-1">
-            <span className={`text-xs ${t.completed ? "line-through" : ""}`}>{t.title}</span>
-            {t.due_label && <span className="text-[9px] text-[var(--text-secondary)] ml-1">{t.due_label}</span>}
+            <span className={`text-[11.5px] text-[var(--text-primary)] ${t.completed ? "line-through" : ""}`}>
+              {t.title}
+            </span>
+            {t.due_label && (
+              <span className="mono ml-1.5 text-[9px] text-[var(--text-muted)]">{t.due_label}</span>
+            )}
           </div>
-          <button onClick={() => deleteTask(t.id)} aria-label={`Delete task ${t.title}`} className="flex h-4 w-4 flex-shrink-0 items-center justify-center opacity-40 hover:opacity-100 focus:opacity-100">
-            <Trash2 size={12} />
+          <button
+            onClick={() => deleteTask(t.id)}
+            aria-label={`Delete task ${t.title}`}
+            className="flex h-4 w-4 flex-shrink-0 items-center justify-center opacity-40 hover:opacity-100 focus:opacity-100"
+          >
+            <Trash2 size={11} />
           </button>
         </div>
       ))}
 
       {tasks.length === 0 && (
-        <div className="text-xs text-[var(--text-secondary)] py-8 text-center">No tasks yet. Add one above.</div>
+        <div className="py-8 text-center text-[11px] text-[var(--text-muted)]">No tasks yet. Add one above.</div>
       )}
     </div>
   );

@@ -1,33 +1,37 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { SplitSquareHorizontal, X } from "lucide-react";
 import type { BrowserSnapshot } from "../types/browser";
 import { getHost } from "../lib/url";
+import { isStartUrl } from "../lib/start-page";
+import { HAS_TAURI } from "../lib/tauri";
+import { StartCanvas } from "./StartCanvas";
 
 interface ViewportHostProps {
   snap: BrowserSnapshot | null;
   onRefresh: () => void;
+  blockedCount?: number;
+  isActive?: boolean;
 }
 
-const QUICK_LINKS = [
-  { label: "Example.com", url: "https://example.com" },
-  { label: "DuckDuckGo", url: "https://duckduckgo.com" },
-  { label: "GitHub", url: "https://github.com" },
-  { label: "Wikipedia", url: "https://wikipedia.org" },
-];
-
-export function ViewportHost({ snap, onRefresh }: ViewportHostProps) {
+export function ViewportHost({ snap, onRefresh, blockedCount = 0, isActive = true }: ViewportHostProps) {
   const containerRef = useRef<HTMLDivElement>(null);
-  const [isTauri] = useState(() => !!window.__TAURI_INTERNALS__);
   const debounceTimer = useRef<number | null>(null);
 
   useEffect(() => {
-    if (!containerRef.current) return;
+    if (!HAS_TAURI || !containerRef.current) return;
 
     const sendBounds = () => {
       if (!containerRef.current) return;
       const rect = containerRef.current.getBoundingClientRect();
-      invoke("set_viewport_bounds", { bounds: { x: Math.round(rect.x), y: Math.round(rect.y), width: Math.round(rect.width), height: Math.round(rect.height) } })
-        .catch(console.error);
+      invoke("set_viewport_bounds", {
+        bounds: {
+          x: Math.round(rect.x),
+          y: Math.round(rect.y),
+          width: Math.round(rect.width),
+          height: Math.round(rect.height),
+        },
+      }).catch(console.error);
     };
 
     const observer = new ResizeObserver(() => {
@@ -51,85 +55,84 @@ export function ViewportHost({ snap, onRefresh }: ViewportHostProps) {
     };
   }, []); // Run once; ResizeObserver auto-updates
 
-
   const activeTab = snap?.tabs.find((t) => t.id === snap.active_tab_id) ?? null;
   const splitTab = snap?.split_tab_id ? snap.tabs.find((t) => t.id === snap.split_tab_id) : null;
+  const startSurface = isStartUrl(activeTab?.url);
 
-  // Defensive: show welcome when snap is unexpectedly null or not in Tauri
-  if (!snap || !isTauri) {
-    return (
-      <div ref={containerRef} className="flex-1 bg-[#0e1118] flex items-center justify-center relative overflow-hidden">
-        {/* Split pane header */}
-        {(snap?.split_tab_id || snap?.overlay_hidden) && (
-          <div className="absolute top-0 left-0 right-0 z-10 flex items-center gap-2 border-b border-white/[0.06] bg-[#0b0d13]/90 px-3 py-1.5 backdrop-blur-sm">
-            {activeTab && <span className="truncate text-xs text-zinc-400">{getHost(activeTab.url)}</span>}
-            {splitTab && <span className="truncate text-xs text-indigo-400">+ {getHost(splitTab.url)}</span>}
-          </div>
-        )}
-
-        {/* Welcome / placeholder */}
-        <div className="space-y-3 p-8 text-center max-w-md">
-          <div className="mx-auto flex h-16 w-16 items-center justify-center rounded-xl border border-white/[0.08] bg-white/[0.04]">
-            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" className="text-zinc-500"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
-          </div>
-          <h2 className="text-base font-medium text-zinc-400">Parikaram Browser</h2>
-          {!isTauri && <p className="max-w-xs text-sm text-zinc-600 mx-auto">Launch with `npm run tauri dev` for native WebView engine.</p>}
-
-          {/* Quick-launch buttons */}
-          <div className="mt-3 grid grid-cols-2 gap-2">
-            {QUICK_LINKS.map((link) => (
-              <button key={link.url} onClick={() => invoke("create_tab", { url: link.url, pinned: false }).then(onRefresh).catch(console.error)}
-                className="rounded-md border border-white/[0.06] bg-white/[0.03] px-3 py-2 text-[11px] font-medium text-zinc-400 hover:bg-white/[0.06] transition-colors">
-                {link.label}
-              </button>
-            ))}
-          </div>
-
-          <p className="text-[9px] text-zinc-700 pt-2">Ctrl+T new tab · Ctrl+Shift+W Work Canvas</p>
-        </div>
-
-        {/* Active tab URL badge */}
-        {activeTab && (
-          <div className="absolute bottom-3 left-1/2 -translate-x-1/2 truncate rounded-md border border-white/[0.06] bg-[#0b0d13]/80 px-3 py-1 text-xs text-zinc-600 backdrop-blur-sm max-w-md">
-            {getHost(activeTab.url)}
-          </div>
-        )}
-
-        {/* Split view close button */}
-        {snap?.split_tab_id && (
-          <button onClick={() => invoke("set_split_tabs", { secondaryTabId: null }).then(onRefresh).catch(console.error)} aria-label="Close split view" className="absolute right-3 top-2 flex h-6 w-6 items-center justify-center rounded text-zinc-600 hover:bg-white/[0.06]" title="Close split view">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
-          </button>
-        )}
-      </div>
-    );
-  }
-
-  // Inside Tauri — native WebView child panes render here automatically.
   return (
-    <div ref={containerRef} className="flex-1 bg-[#0e1118] relative overflow-hidden">
-      {/* Split pane header */}
-      {snap.split_tab_id && snap.viewport.width > 10 && snap.viewport.height > 10 && !snap.overlay_hidden && (
-        <div className="absolute top-0 left-0 right-0 z-[5] flex items-center gap-2 border-b border-white/[0.06] bg-[#0b0d13]/90 px-3 py-1.5 backdrop-blur-sm">
-          {activeTab && <span className="truncate text-xs font-medium text-indigo-400">{getHost(activeTab.url)}</span>}
-          {splitTab && <span className="truncate text-xs text-zinc-600">+ {getHost(splitTab.url)}</span>}
-          <button onClick={() => invoke("set_split_tabs", { secondaryTabId: null }).then(onRefresh).catch(console.error)} className="ml-auto flex h-5 w-5 items-center justify-center rounded text-zinc-600 hover:bg-white/[0.06]">
-            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
+    <div
+      ref={containerRef}
+      className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[var(--viewport-bg)]"
+    >
+      {/* ── Spatial start canvas ── */}
+      {snap && startSurface ? (
+        <StartCanvas
+          key={`${snap.active_space_id}-${activeTab?.id ?? "none"}`}
+          snap={snap}
+          blockedCount={blockedCount}
+          isActive={isActive}
+          onRefresh={onRefresh}
+        />
+      ) : !HAS_TAURI || !snap ? (
+        /* Browser-only fallback: nothing native to embed in dev preview. */
+        <div className="flex flex-1 items-center justify-center p-8">
+          <div className="max-w-sm text-center">
+            <div
+              className="mx-auto flex h-12 w-12 items-center justify-center rounded-[14px] border border-[var(--stroke)] bg-[var(--glass-quiet)]"
+              aria-hidden="true"
+            >
+              <SplitSquareHorizontal size={18} className="text-[var(--text-muted)]" />
+            </div>
+            <h2 className="mt-3 text-[13px] font-medium text-[var(--text-secondary)]">Parikaram Browser</h2>
+            <p className="mt-1 text-[11.5px] leading-relaxed text-[var(--text-muted)]">
+              Run <span className="mono">npm run tauri dev</span> to embed the native WebView engine.
+            </p>
+            <button
+              onClick={() => invoke("create_tab", { url: null, pinned: false }).then(onRefresh).catch(console.error)}
+              className="btn-soft mt-3"
+            >
+              Open start canvas
+            </button>
+          </div>
+        </div>
+      ) : (
+        <div className="flex-1" />
+      )}
+
+      {/* ── Split pane header — only visible while native panes are hidden ── */}
+      {snap?.split_tab_id && !startSurface && (
+        <div className="animate-fade pointer-events-none absolute inset-x-2 top-2 z-10 flex items-center gap-2 rounded-[12px] border border-[var(--stroke)] bg-[var(--glass-strong)] px-3 py-1.5 backdrop-blur-xl">
+          {activeTab && (
+            <span className="mono truncate text-[10.5px] text-[var(--text-primary)]">{getHost(activeTab.url)}</span>
+          )}
+          <span aria-hidden="true" className="h-3 w-px bg-[var(--stroke)]" />
+          {splitTab && (
+            <span className="mono truncate text-[10.5px] text-[var(--text-muted)]">{getHost(splitTab.url)}</span>
+          )}
+          <button
+            onClick={() => invoke("set_split_tabs", { secondaryTabId: null }).then(onRefresh).catch(console.error)}
+            aria-label="Close split view"
+            className="pointer-events-auto ml-auto flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] transition-colors hover:bg-[var(--glass-hover)] hover:text-[var(--text-primary)]"
+          >
+            <X size={11} />
           </button>
         </div>
       )}
 
-      {/* Active tab URL badge (bottom) */}
-      {activeTab && snap.viewport.width > 10 && snap.viewport.height > 10 && !snap.overlay_hidden && (
-        <div className="absolute bottom-3 left-1/2 z-[5] -translate-x-1/2 truncate rounded-md border border-white/[0.06] bg-[#0b0d13]/80 px-3 py-1 text-xs text-zinc-600 backdrop-blur-sm max-w-md">
+      {/* ── Floating URL pill ── */}
+      {activeTab && !startSurface && (
+        <div className="mono pointer-events-none absolute bottom-3 left-1/2 z-10 max-w-md -translate-x-1/2 truncate rounded-full border border-[var(--stroke)] bg-[var(--glass-strong)] px-3 py-1 text-[10px] text-[var(--text-secondary)] backdrop-blur-md">
           {getHost(activeTab.url)}
         </div>
       )}
 
-      {/* Loading indicator */}
+      {/* ── Loading shimmer ── */}
       {activeTab?.is_loading && (
-        <div className="absolute top-0 left-0 right-0 z-[10] h-0.5 overflow-hidden bg-transparent">
-          <div className="h-full w-full origin-left bg-indigo-500 animate-pulse" style={{ animation: "loading 1s ease-in-out infinite" }} />
+        <div className="pointer-events-none absolute inset-x-0 top-0 z-10 h-[2px] overflow-hidden bg-transparent">
+          <div
+            className="loading-sweep h-full w-1/3 rounded-full"
+            style={{ background: "linear-gradient(90deg, transparent, var(--accent), transparent)" }}
+          />
         </div>
       )}
     </div>

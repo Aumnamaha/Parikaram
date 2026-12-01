@@ -1,18 +1,42 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Search, Globe, Folder, Monitor, SplitSquareHorizontal, X, Bot, Layers, Clock } from "lucide-react";
+import {
+  Search,
+  Globe,
+  Folder,
+  Monitor,
+  SplitSquareHorizontal,
+  Sparkles,
+  Layers,
+  Clock,
+  Maximize2,
+  PanelLeft,
+  Plus,
+  Palette,
+  Check,
+} from "lucide-react";
 import type { BrowserSnapshot } from "../types/browser";
 import type { HistoryEntry, BookmarkEntry } from "../types/store";
 import { getHost } from "../lib/url";
+import { fuzzyScore } from "../lib/fuzzy";
+import { isThemeId, THEMES, type ThemeId } from "../lib/theme";
+import { ShortcutBadge } from "./ShortcutBadge";
 
 interface CommandPaletteProps {
   snap: BrowserSnapshot | null;
   workMode: boolean;
+  zenMode: boolean;
+  theme: ThemeId;
   onRefresh: () => void;
   onClose: () => void;
   onToggleAiSidebar: () => void;
   onToggleWorkMode: () => void;
+  onToggleZen: () => void;
+  onToggleSidebar: () => void;
+  onThemeChange: (theme: ThemeId) => void;
 }
+
+type Group = "Go" | "Actions" | "Tabs" | "Spaces" | "History" | "Bookmarks";
 
 type ActionType =
   | "navigateNew"
@@ -22,18 +46,41 @@ type ActionType =
   | "splitView"
   | "toggleAiSidebar"
   | "askAiPage"
-  | "toggleWorkMode";
+  | "toggleWorkMode"
+  | "toggleZen"
+  | "toggleSidebar"
+  | "setTheme"
+  | "createTab"
+  | "createSpace";
 
 interface ActionItem {
   id: string;
+  group: Group;
   label: string;
   subtitle?: string;
+  shortcut?: string[];
   icon: React.ReactNode;
   actionType: ActionType;
   payload?: string;
+  /** Extra searchable words that should not be shown. */
+  keywords?: string;
 }
 
-export function CommandPalette({ snap, workMode, onRefresh, onClose, onToggleAiSidebar, onToggleWorkMode }: CommandPaletteProps) {
+const GROUP_ORDER: Group[] = ["Go", "Actions", "Tabs", "Spaces", "History", "Bookmarks"];
+
+export function CommandPalette({
+  snap,
+  workMode,
+  zenMode,
+  theme,
+  onRefresh,
+  onClose,
+  onToggleAiSidebar,
+  onToggleWorkMode,
+  onToggleZen,
+  onToggleSidebar,
+  onThemeChange,
+}: CommandPaletteProps) {
   const [query, setQuery] = useState("");
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [historyResults, setHistoryResults] = useState<HistoryEntry[]>([]);
@@ -74,124 +121,196 @@ export function CommandPalette({ snap, workMode, onRefresh, onClose, onToggleAiS
     if (!snap) return [];
     const trimmed = query.trim();
     const lower = trimmed.toLowerCase();
-    const matches = (text: string) => !lower || text.toLowerCase().includes(lower);
-    const matchesAny = (...texts: string[]) => !lower || texts.some(matches);
-
     const activeTab = snap.tabs.find((t) => t.id === snap.active_tab_id) ?? null;
-    const list: ActionItem[] = [];
+
+    const raw: ActionItem[] = [];
 
     if (trimmed) {
       const isUrl = !trimmed.includes(" ") && trimmed.includes(".");
-      list.push({
+      raw.push({
         id: "nav-new",
+        group: "Go",
         label: `Open “${trimmed}” in a new tab`,
         subtitle: isUrl ? "URL" : "Search the web",
         icon: <Globe size={14} />,
         actionType: "navigateNew",
         payload: trimmed,
+        keywords: "open url search new tab",
       });
       if (activeTab) {
-        list.push({
+        raw.push({
           id: "nav-active",
+          group: "Go",
           label: `Go to “${trimmed}” in this tab`,
           subtitle: isUrl ? "URL" : "Search the web",
           icon: <Monitor size={14} />,
           actionType: "navigateActive",
           payload: trimmed,
+          keywords: "navigate current tab",
         });
       }
     }
 
-    const actions: ActionItem[] = [];
+    raw.push(
+      {
+        id: "zen-toggle",
+        group: "Actions",
+        label: zenMode ? "Exit Zen Mode" : "Enter Zen Mode",
+        subtitle: zenMode ? "Restore the chrome" : "Hide all chrome, keep the page",
+        shortcut: ["Mod", "\\"],
+        icon: <Maximize2 size={14} />,
+        actionType: "toggleZen",
+        keywords: "zen fullscreen immersive focus",
+      },
+      {
+        id: "sidebar-toggle",
+        group: "Actions",
+        label: "Toggle Sidebar",
+        subtitle: "Collapse or expand the workspace rail",
+        shortcut: ["Mod", "B"],
+        icon: <PanelLeft size={14} />,
+        actionType: "toggleSidebar",
+        keywords: "sidebar collapse rail spaces",
+      },
+      {
+        id: "split-toggle",
+        group: "Actions",
+        label: snap.split_tab_id ? "Close Split View" : "Toggle Split View",
+        subtitle: snap.split_tab_id ? "Return to a single pane" : "View two tabs side by side",
+        shortcut: snap.split_tab_id ? undefined : ["Shift", "Mod", "\\"],
+        icon: <SplitSquareHorizontal size={14} />,
+        actionType: "splitView",
+        keywords: "split dual pane side",
+      },
+      {
+        id: "new-tab",
+        group: "Actions",
+        label: "New Tab",
+        subtitle: "Open the spatial start canvas",
+        shortcut: ["Mod", "T"],
+        icon: <Plus size={14} />,
+        actionType: "createTab",
+        keywords: "create tab new",
+      },
+      {
+        id: "new-space",
+        group: "Actions",
+        label: "New Space",
+        subtitle: "Create a fresh ambient workspace",
+        icon: <Folder size={14} />,
+        actionType: "createSpace",
+        keywords: "create space workspace",
+      },
+      {
+        id: "canvas-toggle",
+        group: "Actions",
+        label: workMode ? "Switch to Browser Mode" : "Switch to Spatial Work Canvas",
+        subtitle: workMode ? "Return to tabbed browsing" : "Infinite canvas with AI cards",
+        shortcut: ["Shift", "Mod", "W"],
+        icon: <Layers size={14} />,
+        actionType: "toggleWorkMode",
+        keywords: "canvas spatial work",
+      },
+      {
+        id: "ai-toggle",
+        group: "Actions",
+        label: "Toggle Neural Copilot",
+        subtitle: "Slide over the Parikaram Neural drawer",
+        shortcut: ["Mod", "E"],
+        icon: <Sparkles size={14} />,
+        actionType: "toggleAiSidebar",
+        keywords: "ai assistant copilot neural",
+      },
+    );
+
+    if (activeTab) {
+      raw.push({
+        id: "ai-ask",
+        group: "Actions",
+        label: "Ask Neural About This Page",
+        subtitle: `Attach ${getHost(activeTab.url) || "the current tab"} as context`,
+        icon: <Sparkles size={14} />,
+        actionType: "askAiPage",
+        keywords: "ai page context summarize",
+      });
+    }
+
+    for (const option of THEMES) {
+      raw.push({
+        id: `theme-${option.id}`,
+        group: "Actions",
+        label: `Theme: ${option.label}`,
+        subtitle: theme === option.id ? "Current theme" : option.hint,
+        icon: theme === option.id ? <Check size={14} /> : <Palette size={14} />,
+        actionType: "setTheme",
+        payload: option.id,
+        keywords: "theme appearance colours",
+      });
+    }
+
     for (const tab of snap.tabs) {
-      if (lower && !`${tab.title} ${tab.url}`.toLowerCase().includes(lower)) continue;
       const spaceName = snap.spaces.find((s) => s.id === tab.space_id)?.name;
-      actions.push({
+      raw.push({
         id: `tab-${tab.id}`,
+        group: "Tabs",
         label: tab.title || "Untitled",
         subtitle: `${getHost(tab.url)}${tab.space_id === snap.active_space_id ? "" : ` · ${spaceName ?? "Other space"}`}`,
         icon: <Monitor size={14} />,
         actionType: "switchTab",
         payload: tab.id,
+        keywords: tab.url,
       });
     }
+
     for (const space of snap.spaces) {
-      if (!matches(space.name)) continue;
       const count = snap.tabs.filter((t) => t.space_id === space.id).length;
-      actions.push({
+      raw.push({
         id: `space-${space.id}`,
-        label: space.name,
+        group: "Spaces",
+        label: `Switch to ${space.name}`,
         subtitle: `${count} ${count === 1 ? "tab" : "tabs"}`,
         icon: <Folder size={14} />,
         actionType: "switchSpace",
         payload: space.id,
-      });
-    }
-    if (matchesAny("switch canvas", "browser mode", "work canvas", "spatial")) {
-      actions.push({
-        id: "toggle-work-mode",
-        label: workMode ? "Switch to Browser Mode" : "Switch to Spatial Work Canvas",
-        subtitle: workMode ? "Return to tabbed browsing (Ctrl+Shift+W)" : "Infinite canvas with AI cards (Ctrl+Shift+W)",
-        icon: <Layers size={14} />,
-        actionType: "toggleWorkMode",
-      });
-    }
-    if (matchesAny("toggle ai", "assistant")) {
-      actions.push({
-        id: "ai-toggle",
-        label: "Toggle AI Assistant",
-        subtitle: "Open the sidebar with Ctrl+E",
-        icon: <Bot size={14} />,
-        actionType: "toggleAiSidebar",
-      });
-    }
-    if (activeTab && matchesAny("ask ai", "page context")) {
-      actions.push({
-        id: "ai-ask",
-        label: "Ask AI About This Page",
-        subtitle: `Attach ${getHost(activeTab.url)} as context`,
-        icon: <Bot size={14} />,
-        actionType: "askAiPage",
-      });
-    }
-    if (snap.split_tab_id) {
-      actions.push({
-        id: "split-off",
-        label: "Close Split View",
-        subtitle: "Return to a single pane",
-        icon: <X size={14} />,
-        actionType: "splitView",
-      });
-    } else if (snap.tabs.filter((t) => t.space_id === snap.active_space_id && !t.pinned).length > 1) {
-      actions.push({
-        id: "split-on",
-        label: "Toggle Split View",
-        subtitle: "Open the active tab alongside another tab",
-        icon: <SplitSquareHorizontal size={14} />,
-        actionType: "splitView",
+        keywords: "space workspace",
       });
     }
 
-    const history: ActionItem[] = historyResults.map((h) => ({
-      id: `history-${h.id}`,
-      label: h.title || h.url,
-      subtitle: h.url,
-      icon: <Clock size={14} />,
-      actionType: "navigateActive",
-      payload: h.url,
-    }));
+    for (const h of historyResults) {
+      raw.push({
+        id: `history-${h.id}`,
+        group: "History",
+        label: h.title || h.url,
+        subtitle: h.url,
+        icon: <Clock size={14} />,
+        actionType: "navigateActive",
+        payload: h.url,
+        keywords: "history visit",
+      });
+    }
 
-    const bookmarks: ActionItem[] = bookmarkResults.map((b) => ({
-      id: `bookmark-${b.id}`,
-      label: b.title || b.url,
-      subtitle: b.url,
-      icon: <Globe size={14} />,
-      actionType: "navigateNew",
-      payload: b.url,
-    }));
+    for (const b of bookmarkResults) {
+      raw.push({
+        id: `bookmark-${b.id}`,
+        group: "Bookmarks",
+        label: b.title || b.url,
+        subtitle: b.url,
+        icon: <Globe size={14} />,
+        actionType: "navigateNew",
+        payload: b.url,
+        keywords: "bookmark saved",
+      });
+    }
 
-    return [...list, ...actions, ...history, ...bookmarks];
-  }, [snap, query, workMode, historyResults, bookmarkResults]);
+    const score = (item: ActionItem) => fuzzyScore(`${item.label} ${item.subtitle ?? ""} ${item.keywords ?? ""}`, lower);
+
+    const filtered = lower ? raw.filter((item) => score(item) > 0) : raw;
+
+    // Group headers stay in a stable order; relevance sorts inside each group.
+    return GROUP_ORDER.flatMap((group) =>
+      filtered.filter((item) => item.group === group).sort((a, b) => score(b) - score(a)),
+    );
+  }, [snap, query, workMode, zenMode, theme, historyResults, bookmarkResults]);
 
   const activeIndex = items.length === 0 ? -1 : Math.min(selectedIndex, items.length - 1);
 
@@ -203,12 +322,33 @@ export function CommandPalette({ snap, workMode, onRefresh, onClose, onToggleAiS
       case "toggleWorkMode":
         onToggleWorkMode();
         break;
+      case "toggleZen":
+        onToggleZen();
+        break;
+      case "toggleSidebar":
+        onToggleSidebar();
+        break;
+      case "setTheme":
+        if (isThemeId(item.payload ?? null)) onThemeChange(item.payload as ThemeId);
+        break;
+      case "createTab":
+        await invoke("create_tab", { url: null, pinned: false }).then(onRefresh).catch(console.error);
+        break;
+      case "createSpace":
+        await invoke("create_space", {
+          name: `Space ${(snap?.spaces.length ?? 0) + 1}`,
+          icon: "sparkles",
+          color: "#22d3ee",
+        }).then(onRefresh).catch(console.error);
+        break;
       case "askAiPage": {
         const tab = snap?.tabs.find((t) => t.id === snap.active_tab_id);
         if (!tab) return;
-        window.dispatchEvent(new CustomEvent("parikaram-ai-ask-page", {
-          detail: { url: tab.url, title: tab.title || "Untitled" },
-        }));
+        window.dispatchEvent(
+          new CustomEvent("parikaram-ai-ask-page", {
+            detail: { url: tab.url, title: tab.title || "Untitled" },
+          }),
+        );
         onToggleAiSidebar();
         break;
       }
@@ -229,8 +369,10 @@ export function CommandPalette({ snap, workMode, onRefresh, onClose, onToggleAiS
         await invoke("switch_space", { spaceId: item.payload }).then(onRefresh).catch(console.error);
         break;
       case "splitView":
-        if (item.id === "split-on" && snap?.active_tab_id) {
-          const candidates = snap.tabs.filter((t) => t.space_id === snap.active_space_id && !t.pinned && t.id !== snap.active_tab_id);
+        if (!snap?.split_tab_id && snap?.active_tab_id) {
+          const candidates = snap.tabs.filter(
+            (t) => t.space_id === snap.active_space_id && !t.pinned && t.id !== snap.active_tab_id,
+          );
           await invoke("set_split_tabs", { secondaryTabId: candidates[0]?.id ?? null }).then(onRefresh).catch(console.error);
         } else {
           await invoke("set_split_tabs", { secondaryTabId: null }).then(onRefresh).catch(console.error);
@@ -240,13 +382,20 @@ export function CommandPalette({ snap, workMode, onRefresh, onClose, onToggleAiS
     onClose();
   };
 
+  const moveSelection = (delta: number) => {
+    if (items.length === 0) return;
+    const next = Math.min(Math.max(activeIndex + delta, 0), items.length - 1);
+    setSelectedIndex(next);
+    document.getElementById(`palette-item-${items[next].id}`)?.scrollIntoView({ block: "nearest" });
+  };
+
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === "ArrowDown") {
       e.preventDefault();
-      setSelectedIndex((i) => Math.min(i + 1, Math.max(items.length - 1, 0)));
+      moveSelection(1);
     } else if (e.key === "ArrowUp") {
       e.preventDefault();
-      setSelectedIndex((i) => Math.max(i - 1, 0));
+      moveSelection(-1);
     } else if (e.key === "Enter" && activeIndex >= 0 && items[activeIndex]) {
       e.preventDefault();
       void handleAction(items[activeIndex]);
@@ -260,17 +409,17 @@ export function CommandPalette({ snap, workMode, onRefresh, onClose, onToggleAiS
       role="dialog"
       aria-modal="true"
       aria-label="Command palette"
-      className="fixed inset-0 z-[999] flex items-start justify-center pt-[18vh]"
-      onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}
+      className="fixed inset-0 z-[999] flex items-start justify-center pt-[14vh]"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
     >
-      {/* Backdrop - darkened overlay */}
-      <div className="absolute inset-0 bg-black/60 backdrop-blur-sm" aria-hidden="true" />
+      <div className="animate-fade absolute inset-0 bg-black/55" aria-hidden="true" />
 
-      {/* Palette container */}
-      <div className="relative w-full max-w-lg mx-4 rounded-xl overflow-hidden shadow-2xl border border-[var(--border-subtle)]" style={{ backgroundColor: "rgba(18, 18, 30, 0.98)" }}>
-        {/* Search input */}
-        <div className="flex items-center gap-3 px-4 py-3 border-b border-[var(--border-subtle)]">
-          <Search size={18} className="text-[var(--accent)] flex-shrink-0" aria-hidden="true" />
+      <div className="glass glass-overlay edge-light animate-rise relative mx-4 w-full max-w-xl overflow-hidden bg-[var(--glass-strong)] shadow-2xl">
+        {/* Search */}
+        <div className="flex items-center gap-3 border-b border-[var(--stroke-soft)] px-4 py-3.5">
+          <Search size={17} className="flex-shrink-0 text-[var(--accent)]" aria-hidden="true" />
           <input
             ref={inputRef}
             type="text"
@@ -280,42 +429,103 @@ export function CommandPalette({ snap, workMode, onRefresh, onClose, onToggleAiS
             aria-autocomplete="list"
             aria-label="Search or run a command"
             value={query}
-            onChange={(e) => { setQuery(e.target.value); setSelectedIndex(0); }}
+            onChange={(e) => {
+              setQuery(e.target.value);
+              setSelectedIndex(0);
+            }}
             onKeyDown={handleKeyDown}
-            placeholder="Type a URL, search query, or command..."
-            className="flex-1 bg-transparent text-sm outline-none placeholder:text-[var(--text-secondary)]"
+            placeholder="Jump to a tab, run a command, or type a URL…"
+            className="flex-1 bg-transparent text-[13.5px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
           />
-          <kbd className="px-2 py-0.5 text-[10px] rounded border border-[var(--border-subtle)] text-[var(--text-secondary)]">ESC</kbd>
+          <kbd className="kbd">ESC</kbd>
         </div>
 
-        {/* Results list */}
-        <div id="command-palette-results" role="listbox" aria-label="Results" className="max-h-72 overflow-y-auto py-1">
+        {/* Results */}
+        <div
+          id="command-palette-results"
+          role="listbox"
+          aria-label="Results"
+          className="max-h-[52vh] overflow-y-auto px-1.5 py-1.5"
+        >
           {items.length === 0 && (
-            <div className="px-4 py-6 text-center text-sm text-[var(--text-secondary)]">No matching commands</div>
+            <div className="px-4 py-8 text-center text-[12.5px] text-[var(--text-muted)]">
+              Nothing matches “{query.trim()}”
+            </div>
           )}
-          {items.map((item, i) => (
-            <button
-              key={item.id}
-              role="option"
-              aria-selected={i === activeIndex}
-              onClick={() => handleAction(item)}
-              onMouseEnter={() => setSelectedIndex(i)}
-              className={`w-full flex items-center gap-3 px-4 py-2.5 text-left transition-colors ${i === activeIndex ? "bg-[var(--accent)]/10" : "hover:bg-white/[0.03]"}`}
-            >
-              <span className="text-[var(--accent)] flex-shrink-0" aria-hidden="true">{item.icon}</span>
-              <div className="flex-1 min-w-0">
-                <div className={`text-sm truncate ${i === activeIndex ? "text-[var(--accent)]" : "text-[var(--text-primary)]"}`}>{item.label}</div>
-                {item.subtitle && <div className="text-xs text-[var(--text-secondary)] truncate">{item.subtitle}</div>}
+
+          {items.map((item, i) => {
+            const startsGroup = i === 0 || items[i - 1].group !== item.group;
+            const selected = i === activeIndex;
+            return (
+              <div key={item.id}>
+                {startsGroup && (
+                  <div className="px-2.5 pb-1 pt-2.5 text-[9px] font-semibold uppercase tracking-[0.22em] text-[var(--text-muted)]">
+                    {item.group}
+                  </div>
+                )}
+                <button
+                  id={`palette-item-${item.id}`}
+                  role="option"
+                  aria-selected={selected}
+                  onClick={() => void handleAction(item)}
+                  onMouseEnter={() => setSelectedIndex(i)}
+                  className={`flex w-full items-center gap-3 rounded-[10px] px-2.5 py-2 text-left transition-colors duration-150 ${
+                    selected ? "bg-[var(--accent-soft)]" : "hover:bg-[var(--glass-quiet)]"
+                  }`}
+                >
+                  <span
+                    className={`flex h-7 w-7 flex-shrink-0 items-center justify-center rounded-lg border ${
+                      selected
+                        ? "border-[color-mix(in_srgb,var(--accent)_38%,transparent)] text-[var(--accent)]"
+                        : "border-[var(--stroke-soft)] text-[var(--text-secondary)]"
+                    }`}
+                    aria-hidden="true"
+                  >
+                    {item.icon}
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span
+                      className={`block truncate text-[12.5px] ${
+                        selected ? "text-[var(--text-primary)]" : "text-[var(--text-secondary)]"
+                      }`}
+                    >
+                      {item.label}
+                    </span>
+                    {item.subtitle && (
+                      <span className="mono flex items-center gap-1.5 truncate text-[10px] text-[var(--text-muted)]">
+                        {item.subtitle}
+                        {item.shortcut && <ShortcutBadge keys={item.shortcut} />}
+                      </span>
+                    )}
+                  </span>
+                  {selected && (
+                    <kbd className="kbd flex-shrink-0">↵</kbd>
+                  )}
+                </button>
               </div>
-            </button>
-          ))}
+            );
+          })}
         </div>
 
         {/* Footer */}
-        <div className="px-4 py-2 border-t border-[var(--border-subtle)] flex items-center gap-3 text-[10px] text-[var(--text-secondary)]">
-          <span><kbd className="px-1 rounded bg-white/5">↑↓</kbd> Navigate</span>
-          <span><kbd className="px-1 rounded bg-white/5">Enter</kbd> Select</span>
-          <span><kbd className="px-1 rounded bg-white/5">Esc</kbd> Close</span>
+        <div className="flex items-center gap-3 border-t border-[var(--stroke-soft)] px-4 py-2 text-[10px] text-[var(--text-muted)]">
+          <span className="flex items-center gap-1">
+            <kbd className="kbd">↑</kbd>
+            <kbd className="kbd">↓</kbd>
+            Navigate
+          </span>
+          <span className="flex items-center gap-1">
+            <kbd className="kbd">↵</kbd>
+            Select
+          </span>
+          <span className="flex items-center gap-1">
+            <kbd className="kbd">Esc</kbd>
+            Close
+          </span>
+          <span className="ml-auto flex items-center gap-1 text-[var(--text-secondary)]">
+            <Sparkles size={10} className="text-[var(--accent)]" />
+            Parikaram
+          </span>
         </div>
       </div>
     </div>

@@ -220,6 +220,12 @@ export function WorkCanvas({ snap, activeSpaceId }: WorkCanvasProps) {
   /* ── Mouse handlers for pan/zoom/drag/connect ─────────────── */
 
   const surfaceRef = useRef<HTMLDivElement>(null);
+  const pendingResearchTimers = useRef<Set<number>>(new Set());
+
+  useEffect(() => () => {
+    pendingResearchTimers.current.forEach((timer) => window.clearTimeout(timer));
+    pendingResearchTimers.current.clear();
+  }, []);
 
   // Native, non-passive wheel handler: React's onWheel listener is passive,
   // so preventDefault there would be ignored and the webview would zoom.
@@ -329,7 +335,8 @@ export function WorkCanvas({ snap, activeSpaceId }: WorkCanvasProps) {
     const baseY = (-panY + window.innerHeight / 2 - DEFAULTS.nodeHeight) / zoom;
 
     for (let i = 0; i < prompts.length; i++) {
-      window.setTimeout(() => {
+      const timer = window.setTimeout(() => {
+        pendingResearchTimers.current.delete(timer);
         const id = `node-ai-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 8)}`;
         const requestId = `research-${id}`;
         const newNode: UiCanvasNode = {
@@ -358,6 +365,7 @@ export function WorkCanvas({ snap, activeSpaceId }: WorkCanvasProps) {
           },
         }).catch((e) => console.error(`AI stream failed for card ${i}:`, e));
       }, i * 500);
+      pendingResearchTimers.current.add(timer);
     }
   }, [snap, spaceId, panX, panY, zoom, persistNode]);
 
@@ -386,9 +394,9 @@ export function WorkCanvas({ snap, activeSpaceId }: WorkCanvasProps) {
   }
 
   return (
-    <div className="h-full w-full relative overflow-hidden bg-[var(--bg-primary)]">
+    <div className="relative h-full w-full overflow-hidden bg-[var(--viewport-bg)]">
       {/* Canvas toolbar */}
-      <div className="absolute top-3 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 px-3 py-2 rounded-xl border border-[var(--border-subtle)]" style={{ backgroundColor: "rgba(18, 18, 30, 0.95)" }}>
+      <div className="glass edge-light absolute left-1/2 top-3 z-20 flex -translate-x-1/2 items-center gap-2 overflow-x-auto px-3 py-2">
         <button onClick={() => addNode("web")} className="px-2.5 py-1 text-xs bg-white/5 hover:bg-white/10 rounded-lg transition-colors flex items-center gap-1" title="Web Card"><Globe size={14} /> Web</button>
         <button onClick={() => addNode("ai-card")} className="px-2.5 py-1 text-xs bg-violet-500/15 hover:bg-violet-500/25 rounded-lg transition-colors flex items-center gap-1 text-violet-400" title="AI Card"><Bot size={14} /> AI</button>
         <button onClick={() => addNode("table")} className="px-2.5 py-1 text-xs bg-white/5 hover:bg-white/10 rounded-lg transition-colors flex items-center gap-1" title="Table"><TableIcon size={14} /> Table</button>
@@ -441,15 +449,15 @@ export function WorkCanvas({ snap, activeSpaceId }: WorkCanvasProps) {
               if (!src || !tgt) return null;
               const x1 = src.x + src.width / 2, y1 = src.y + src.height;
               const x2 = tgt.x + tgt.width / 2, y2 = tgt.y;
-              return <path key={edge.id} d={bezierPath(x1, y1, x2, y2)} stroke="rgba(99,102,241,0.5)" strokeWidth="2" fill="none" className="pointer-events-auto cursor-pointer hover:stroke-violet-400 transition-colors" />;
+              return <path key={edge.id} d={bezierPath(x1, y1, x2, y2)} stroke="color-mix(in srgb, var(--accent) 55%, transparent)" strokeWidth="2" fill="none" className="pointer-events-auto cursor-pointer transition-colors hover:stroke-[var(--accent)]" />;
             })}
           </svg>
 
           {/* Node cards */}
           {nodes.map((node) => (
-            <div key={node.id} className={`absolute rounded-xl border shadow-lg overflow-hidden select-none group ${connectingFrom === node.id ? "ring-2 ring-[var(--accent)]" : ""}`} style={{ left: node.x, top: node.y, width: node.width, height: node.height, backgroundColor: "rgba(24, 24, 36, 0.97)", borderColor: connectingFrom === node.id ? "var(--accent)" : "var(--border-subtle)", zIndex: draggingNode === node.id ? 10 : 5 }}>
+            <div key={node.id} className={`group absolute select-none overflow-hidden rounded-[14px] border shadow-lg ${connectingFrom === node.id ? "ring-2 ring-[var(--accent)]" : ""}`} style={{ left: node.x, top: node.y, width: node.width, height: node.height, backgroundColor: "var(--glass-strong)", borderColor: connectingFrom === node.id ? "var(--accent)" : "var(--stroke)", zIndex: draggingNode === node.id ? 10 : 5 }}>
               {/* Header / drag handle */}
-              <div className="flex items-center justify-between px-3 py-2 border-b border-[var(--border-subtle)] cursor-move bg-white/[0.02]" onMouseDown={(e) => { e.stopPropagation(); setDraggingNode(node.id); dragRef.current = { type: "node", nodeId: node.id, startX: e.clientX, startY: e.clientY, nodeStartX: node.x, nodeStartY: node.y }; }}>
+              <div className="flex cursor-move items-center justify-between border-b border-[var(--stroke-soft)] bg-[var(--glass-quiet)] px-3 py-2" onMouseDown={(e) => { e.stopPropagation(); setDraggingNode(node.id); dragRef.current = { type: "node", nodeId: node.id, startX: e.clientX, startY: e.clientY, nodeStartX: node.x, nodeStartY: node.y }; }}>
                 <div className="flex items-center gap-1.5 text-xs font-medium truncate flex-1 min-w-0">
                   {node.kind === "web" && <Globe size={12} className="text-[var(--accent)]" />}
                   {node.kind === "ai-card" && <Bot size={12} className="text-violet-400" />}
@@ -474,7 +482,7 @@ export function WorkCanvas({ snap, activeSpaceId }: WorkCanvasProps) {
             if (!src) return null;
             const mx = (cursorPos.x - panX) / zoom;
             const my = (cursorPos.y - panY) / zoom;
-            return <svg className="absolute inset-0 pointer-events-none" style={{ width: "100%", height: "100%" }} aria-hidden="true"><path d={bezierPath(src.x + src.width / 2, src.y + src.height, mx, my)} stroke="rgba(99,102,241,0.7)" strokeWidth="2" fill="none" strokeDasharray="6 3" /></svg>;
+            return <svg className="pointer-events-none absolute inset-0" style={{ width: "100%", height: "100%" }} aria-hidden="true"><path d={bezierPath(src.x + src.width / 2, src.y + src.height, mx, my)} stroke="color-mix(in srgb, var(--accent) 70%, transparent)" strokeWidth="2" fill="none" strokeDasharray="6 3" /></svg>;
           })()}
 
         </div>

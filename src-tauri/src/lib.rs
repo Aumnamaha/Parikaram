@@ -101,10 +101,7 @@ pub fn run() {
                         browser_inner.active_space_id.clone()
                     },
                     title: t["title"].as_str().unwrap_or("Untitled").to_string(),
-                    url: t["url"]
-                        .as_str()
-                        .unwrap_or("https://example.com")
-                        .to_string(),
+                    url: t["url"].as_str().unwrap_or(browser::START_URL).to_string(),
                     pinned: t["pinned"].as_bool().unwrap_or(false),
                     is_active: false,
                     is_loading: false,
@@ -132,7 +129,7 @@ pub fn run() {
                     id: tid.clone(),
                     space_id: sid,
                     title: "Welcome to Parikaram".to_string(),
-                    url: "https://example.com".to_string(),
+                    url: browser::START_URL.to_string(),
                     pinned: false,
                     is_active: true,
                     is_loading: false,
@@ -146,6 +143,19 @@ pub fn run() {
             app.manage(browser_state);
             app.manage(adblock::AdblockState(Default::default()));
             app.manage(ai::AiState::default());
+
+            #[cfg(desktop)]
+            {
+                let app_handle = app.handle().clone();
+                std::thread::spawn(move || loop {
+                    std::thread::sleep(std::time::Duration::from_secs(30));
+                    if app_handle.get_window("main").is_none() {
+                        break;
+                    }
+                    browser::prune_inactive_webviews(&app_handle);
+                });
+            }
+
             eprintln!("[boot] setup() finished");
             Ok(())
         })

@@ -16,13 +16,12 @@ export function BookmarksBar({ bookmarks, snap, onRefresh }: BookmarksBarProps) 
 
   const activeTab = snap.tabs.find((t) => t.id === snap.active_tab_id);
   const isCurrentPageBookmarked = bookmarks.some(
-    (b) => b.url === activeTab?.url && activeTab?.url !== "about:blank"
+    (b) => b.url === activeTab?.url && activeTab?.url !== "about:blank",
   );
 
   const handleNavigate = async (url: string) => {
     if (!snap || !snap.active_tab_id) return;
-    await invoke("navigate_tab", { tabId: snap.active_tab_id, input: url })
-      .then(onRefresh).catch(console.error);
+    await invoke("navigate_tab", { tabId: snap.active_tab_id, input: url }).then(onRefresh).catch(console.error);
   };
 
   const handleToggleBookmark = async () => {
@@ -33,9 +32,12 @@ export function BookmarksBar({ bookmarks, snap, onRefresh }: BookmarksBarProps) 
         await invoke("remove_bookmark", { id: existing.id }).then(onRefresh).catch(console.error);
       } else {
         await invoke("add_bookmark", { title: activeTab.title, url: activeTab.url, spaceId: null })
-          .then(onRefresh).catch(console.error);
+          .then(onRefresh)
+          .catch(console.error);
       }
-    } catch (e) { console.error("Bookmark toggle failed:", e); }
+    } catch (e) {
+      console.error("Bookmark toggle failed:", e);
+    }
   };
 
   const handleRemove = async (id: string) => {
@@ -43,33 +45,47 @@ export function BookmarksBar({ bookmarks, snap, onRefresh }: BookmarksBarProps) 
   };
 
   return (
-    <div className="h-8 flex items-center gap-1 px-3 overflow-x-auto bg-[var(--bg-secondary)]/60 border-b border-[var(--border-subtle)] backdrop-blur-sm" style={{ WebkitAppRegion: "no-drag" } as DragRegionStyle}>
-      <div className="flex items-center gap-1 flex-1 overflow-x-auto">
+    <div
+      className="flex h-8 shrink-0 items-center gap-1.5 px-3"
+      style={{ WebkitAppRegion: "no-drag" } as DragRegionStyle}
+    >
+      <div className="flex flex-1 items-center gap-1 overflow-x-auto">
         {bookmarks.map((bm) => (
           <div
             key={bm.id}
-            className="group flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] bg-white/5 hover:bg-white/10 transition-colors flex-shrink-0 max-w-[180px]"
+            className="group flex max-w-[190px] flex-shrink-0 items-center gap-1.5 rounded-full border border-transparent px-2 py-[3px] text-[10.5px] text-[var(--text-secondary)] transition-colors duration-200 hover:border-[var(--stroke-soft)] hover:bg-[var(--glass-quiet)] hover:text-[var(--text-primary)]"
           >
-            <button onClick={() => handleNavigate(bm.url)} className="flex min-w-0 items-center gap-1" title={bm.title || bm.url}>
-              <Globe size={10} className="opacity-40 flex-shrink-0" aria-hidden="true" />
-              <span className="truncate">{getHost(bm.url)}</span>
+            <button
+              onClick={() => handleNavigate(bm.url)}
+              className="flex min-w-0 items-center gap-1.5"
+              title={bm.title || bm.url}
+            >
+              <Globe size={9} className="flex-shrink-0 opacity-50" aria-hidden="true" />
+              <span className="mono truncate">{getHost(bm.url) || bm.title}</span>
             </button>
             <button
               onClick={() => handleRemove(bm.id)}
               aria-label={`Remove bookmark ${bm.title || bm.url}`}
-              className="flex h-4 w-4 flex-shrink-0 items-center justify-center opacity-0 transition-opacity group-hover:opacity-60 hover:!opacity-100 focus:opacity-100"
+              className="flex h-3.5 w-3.5 flex-shrink-0 items-center justify-center opacity-0 transition-opacity duration-200 group-hover:opacity-60 hover:opacity-100 focus-visible:opacity-100"
             >
-              <X size={10} />
+              <X size={9} />
             </button>
           </div>
         ))}
       </div>
 
       {activeTab?.url && activeTab.url !== "about:blank" && (
-        <button onClick={handleToggleBookmark} aria-label={isCurrentPageBookmarked ? "Remove bookmark" : "Bookmark this page"} className={`flex-shrink-0 w-6 h-5 flex items-center justify-center rounded transition-colors ${
-          isCurrentPageBookmarked ? "text-yellow-400" : "text-[var(--text-secondary)] hover:text-yellow-400"
-        }`} title={isCurrentPageBookmarked ? "Remove bookmark" : "Bookmark this page"}>
-          <Star size={13} fill={isCurrentPageBookmarked ? "currentColor" : "none"} />
+        <button
+          onClick={handleToggleBookmark}
+          aria-label={isCurrentPageBookmarked ? "Remove bookmark" : "Bookmark this page"}
+          title={isCurrentPageBookmarked ? "Remove bookmark" : "Bookmark this page"}
+          className={`flex h-5 w-5 flex-shrink-0 items-center justify-center rounded-full transition-colors duration-200 ${
+            isCurrentPageBookmarked
+              ? "text-amber-400"
+              : "text-[var(--text-muted)] hover:bg-[var(--glass-quiet)] hover:text-amber-400"
+          }`}
+        >
+          <Star size={12} fill={isCurrentPageBookmarked ? "currentColor" : "none"} />
         </button>
       )}
     </div>

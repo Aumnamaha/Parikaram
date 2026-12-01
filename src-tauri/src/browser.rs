@@ -87,6 +87,15 @@ pub fn compute_pane_rects(
     (left, right)
 }
 
+/// Internal URL for the React spatial start canvas. Tabs pointing here never
+/// get a native child webview, so the dashboard is never covered by a page.
+pub const START_URL: &str = "parikaram://start";
+
+#[allow(dead_code)]
+pub fn is_start_url(url: &str) -> bool {
+    url.trim().eq_ignore_ascii_case(START_URL)
+}
+
 pub struct BrowserInner {
     pub spaces: Vec<Space>,
     pub active_space_id: String,
@@ -111,7 +120,7 @@ impl Default for BrowserInner {
             id: tid.clone(),
             space_id: sid.clone(),
             title: "Welcome to Parikaram".to_string(),
-            url: "https://example.com".to_string(),
+            url: START_URL.to_string(),
             pinned: false,
             is_active: true,
             is_loading: false,
@@ -135,6 +144,9 @@ impl Default for BrowserInner {
 
 #[derive(Default)]
 pub struct BrowserState(pub Mutex<BrowserInner>);
+
+#[cfg(desktop)]
+static WEBVIEW_SYNC_LOCK: Mutex<()> = Mutex::new(());
 
 impl BrowserState {
     pub fn snapshot(&self) -> BrowserSnapshot {
@@ -174,14 +186,107 @@ fn persist_workspace(
 }
 
 #[cfg(desktop)]
+fn track_tab_navigation(
+    app: AppHandle,
+    tab_id: String,
+) -> impl Fn(&tauri::Url) -> bool + Send + 'static {
+    move |url| {
+        let state = app.state::<BrowserState>();
+        if let Ok(mut inner) = state.0.lock() {
+            if let Some(tab) = inner.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+                tab.url = url.to_string();
+            }
+        }
+        let store = app.state::<crate::store::StoreState>();
+        if let Err(error) = persist_workspace(&store, &state) {
+            eprintln!("Failed to persist tab URL: {error}");
+        }
+        true
+    }
+}
+
+#[cfg(desktop)]
+fn prune_inactive_webviews_inner(app: &AppHandle, snap: &BrowserSnapshot) {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+
+    static INACTIVE_SINCE: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    let inactive_since = INACTIVE_SINCE.get_or_init(Default::default);
+    let active_ids: HashSet<&str> = snap
+        .active_tab_id
+        .iter()
+        .chain(snap.split_tab_id.iter())
+        .map(String::as_str)
+        .collect();
+    let restorable_ids: HashSet<&str> = snap
+        .tabs
+        .iter()
+        .filter(|tab| !is_start_url(&tab.url))
+        .map(|tab| tab.id.as_str())
+        .collect();
+    let now = Instant::now();
+    let mut to_close = Vec::new();
+
+    if let Ok(mut inactive_since) = inactive_since.lock() {
+        inactive_since.retain(|id, _| restorable_ids.contains(id.as_str()));
+        for tab in &snap.tabs {
+            if is_start_url(&tab.url) || active_ids.contains(tab.id.as_str()) {
+                inactive_since.remove(&tab.id);
+                continue;
+            }
+            if app.get_webview(&format!("tab-{}", tab.id)).is_some() {
+                let since = inactive_since.entry(tab.id.clone()).or_insert(now);
+                if should_discard_inactive_webview(now.duration_since(*since)) {
+                    to_close.push(tab.id.clone());
+                }
+            }
+        }
+    }
+
+    for tab_id in to_close {
+        if let Some(webview) = app.get_webview(&format!("tab-{tab_id}")) {
+            let _ = webview.close();
+        }
+    }
+}
+
+#[cfg(desktop)]
+fn should_discard_inactive_webview(elapsed: std::time::Duration) -> bool {
+    elapsed >= std::time::Duration::from_secs(10 * 60)
+}
+
+#[cfg(desktop)]
+pub(crate) fn prune_inactive_webviews(app: &AppHandle) {
+    let _sync_guard = WEBVIEW_SYNC_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let Some(state) = app.try_state::<BrowserState>() else {
+        return;
+    };
+    let Ok(inner) = state.0.lock() else {
+        return;
+    };
+    let snap = BrowserSnapshot {
+        spaces: inner.spaces.clone(),
+        active_space_id: inner.active_space_id.clone(),
+        tabs: inner.tabs.clone(),
+        active_tab_id: inner.active_tab_id.clone(),
+        split_tab_id: inner.split_tab_id.clone(),
+        viewport: inner.viewport.clone(),
+        overlay_hidden: inner.overlay_hidden,
+    };
+    prune_inactive_webviews_inner(app, &snap);
+}
+
+#[cfg(desktop)]
 pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
     use tauri::webview::WebviewBuilder;
     use tauri::{LogicalPosition, LogicalSize, Rect, WebviewUrl};
 
     // Commands run concurrently, so two syncs can both observe "no webview yet"
     // and race into add_child. Serialize the whole sync to keep it idempotent.
-    static SYNC_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _sync_guard = SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _sync_guard = WEBVIEW_SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     eprintln!(
         "[sync] active_tab={:?} vp={:?} overlay_hidden={} tabs={}",
@@ -203,6 +308,15 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
     let valid_ids: std::collections::HashSet<String> =
         snap.tabs.iter().map(|t| t.id.clone()).collect();
 
+    // Start-canvas tabs render in React: attaching a native webview would paint
+    // a page over the dashboard, so they are excluded from every visibility path.
+    let start_ids: std::collections::HashSet<String> = snap
+        .tabs
+        .iter()
+        .filter(|t| is_start_url(&t.url))
+        .map(|t| t.id.clone())
+        .collect();
+
     // app.webviews() returns (String label, Webview) tuples
     let mut existing_labels: Vec<String> = Vec::new();
     for (label, _) in app.webviews() {
@@ -222,10 +336,14 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
     let mut visible_tab_ids: Vec<String> = Vec::new();
     if !snap.overlay_hidden && snap.viewport.width > 10.0 && snap.viewport.height > 10.0 {
         if let Some(ref aid) = snap.active_tab_id {
-            visible_tab_ids.push(aid.clone());
+            if !start_ids.contains(aid) {
+                visible_tab_ids.push(aid.clone());
+            }
         }
         if let Some(ref sid) = snap.split_tab_id {
-            visible_tab_ids.push(sid.clone());
+            if !start_ids.contains(sid) {
+                visible_tab_ids.push(sid.clone());
+            }
         }
     }
 
@@ -233,6 +351,7 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
     if let Some(ref aid) = snap.active_tab_id {
         let label = format!("tab-{}", aid);
         if valid_ids.contains(aid)
+            && !start_ids.contains(aid)
             && !snap.overlay_hidden
             && snap.viewport.width > 10.0
             && snap.viewport.height > 10.0
@@ -251,7 +370,11 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
                 eprintln!("[sync] calling add_child for {}", label);
                 match window.add_child(
                     WebviewBuilder::new(&label, WebviewUrl::External(parsed_url))
-                        .initialization_script(&shield_script),
+                        .initialization_script(&shield_script)
+                        .background_throttling(
+                            tauri::utils::config::BackgroundThrottlingPolicy::Throttle,
+                        )
+                        .on_navigation(track_tab_navigation(app.clone(), aid.clone())),
                     LogicalPosition::new(primary_rect.x, primary_rect.y),
                     LogicalSize::new(primary_rect.width, primary_rect.height),
                 ) {
@@ -269,6 +392,7 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
     // Show / position split tab at secondary rect
     if let Some(ref sid) = snap.split_tab_id {
         if valid_ids.contains(sid)
+            && !start_ids.contains(sid)
             && !snap.overlay_hidden
             && snap.viewport.width > 10.0
             && snap.viewport.height > 10.0
@@ -292,7 +416,11 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
                             format!("tab-{}", sid),
                             WebviewUrl::External(parsed_url),
                         )
-                        .initialization_script(&shield_script),
+                        .initialization_script(&shield_script)
+                        .background_throttling(
+                            tauri::utils::config::BackgroundThrottlingPolicy::Throttle,
+                        )
+                        .on_navigation(track_tab_navigation(app.clone(), sid.clone())),
                         LogicalPosition::new(rr.x, rr.y),
                         LogicalSize::new(rr.width, rr.height),
                     ) {
@@ -316,6 +444,8 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
             }
         }
     }
+
+    prune_inactive_webviews_inner(app, snap);
 }
 
 #[cfg(not(desktop))]
@@ -408,11 +538,11 @@ pub async fn create_tab(
         }
     }
     let tid = uuid::Uuid::new_v4().to_string();
-    let mut target_url = url.unwrap_or_else(|| normalize_input_to_url(""));
+    let mut target_url = url.unwrap_or_else(|| START_URL.to_string());
     // Block ad/tracker URLs on tab creation
     {
         let mut ab = adblock.0.lock().map_err(|e| e.to_string())?;
-        if ab.check_url(&target_url, &target_url, "document", None) {
+        if !is_start_url(&target_url) && ab.check_url(&target_url, &target_url, "document", None) {
             target_url = "https://example.com".to_string();
         }
     }
@@ -650,6 +780,17 @@ pub async fn set_tab_pinned(
 mod tests {
     use super::*;
 
+    #[cfg(desktop)]
+    #[test]
+    fn test_inactive_webview_discard_threshold() {
+        assert!(!should_discard_inactive_webview(
+            std::time::Duration::from_secs(599)
+        ));
+        assert!(should_discard_inactive_webview(
+            std::time::Duration::from_secs(600)
+        ));
+    }
+
     #[test]
     fn test_normalize_url_schemes() {
         assert_eq!(
@@ -711,6 +852,20 @@ mod tests {
         let snap = state.snapshot();
         assert_eq!(snap.spaces.len(), 1);
         assert_eq!(snap.active_space_id, "space-personal");
+    }
+
+    #[test]
+    fn test_start_url_detection() {
+        assert!(is_start_url("parikaram://start"));
+        assert!(is_start_url("  PARIKARAM://START  "));
+        assert!(!is_start_url("https://example.com"));
+        assert!(!is_start_url(""));
+    }
+
+    #[test]
+    fn test_default_tab_opens_start_canvas() {
+        let state = BrowserState::default();
+        assert!(is_start_url(&state.snapshot().tabs[0].url));
     }
 
     #[test]

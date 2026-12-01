@@ -456,7 +456,7 @@ pub async fn switch_profile(
                 title: t["title"].as_str().unwrap_or("Untitled").to_string(),
                 url: t["url"]
                     .as_str()
-                    .unwrap_or("https://example.com")
+                    .unwrap_or(crate::browser::START_URL)
                     .to_string(),
                 pinned: t["pinned"].as_bool().unwrap_or(false),
                 is_active: false,
@@ -482,7 +482,7 @@ pub async fn switch_profile(
                 id: tid.clone(),
                 space_id: active_space,
                 title: "Welcome to Parikaram".to_string(),
-                url: "https://example.com".to_string(),
+                url: crate::browser::START_URL.to_string(),
                 pinned: false,
                 is_active: true,
                 is_loading: false,
