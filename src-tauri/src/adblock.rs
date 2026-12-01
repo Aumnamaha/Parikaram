@@ -321,13 +321,13 @@ impl AdblockInner {
         // Build script via string concatenation to avoid Rust format! brace escaping issues
         let patterns_str = host_patterns.join(",");
         let mut js = String::new();
-        js.push_str("(function(){try{var _p=");
+        js.push_str("(function(){try{var _p=[");
         js.push_str(&patterns_str);
-        js.push_str(";var _b=function(u){for(var i=0;i<_p.length;i++)if(u.indexOf(_p[i])!==-1)return true;return false};");
+        js.push_str("];var _b=function(u){var s=typeof u==='string'?u:(u&&u.url)||'';for(var i=0;i<_p.length;i++)if(s.indexOf(_p[i])!==-1)return true;return false};");
         js.push_str("var _ofetch=window.fetch;window.fetch=function(){var a=arguments;if(_b(a[0])){console.log('[Parikaram Shield] Blocked:',a[0]);return Promise.resolve(new Response('',{status:204}))}return _ofetch.apply(window,a)};");
-        js.push_str("var _oXHR=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){if(_b(u)){console.log('[Parikaram Shield] Blocked XHR:',u);this._blocked=true;return}return _oXHR.apply(this,arguments)}};");
-        js.push_str("var _osb=navigator.sendBeacon;navigator.sendBeacon=function(u,d){if(_b(u)){console.log('[Parikaram Shield] Blocked beacon:',u);return false}return _osb.call(navigator,u,d)}};");
-        js.push_str(r#"document.querySelectorAll('[data-ad],[.adsbygoogle],ins.adsbygoogle,[class*="ad-"][class*="slot"],[id*="ad_"]').forEach(function(el){el.style.display='none';el.style.height='0';el.style.overflow='hidden'})}"#.to_string().as_str());
+        js.push_str("var _oXHR=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){if(_b(u)){console.log('[Parikaram Shield] Blocked XHR:',u);this._blocked=true;return}return _oXHR.apply(this,arguments)};");
+        js.push_str("var _osb=navigator.sendBeacon;navigator.sendBeacon=function(u,d){if(_b(u)){console.log('[Parikaram Shield] Blocked beacon:',u);return false}return _osb.call(navigator,u,d)};");
+        js.push_str(r#"document.querySelectorAll('[data-ad],[.adsbygoogle],ins.adsbygoogle,[class*="ad-"][class*="slot"],[id*="ad_"]').forEach(function(el){el.style.display='none';el.style.height='0';el.style.overflow='hidden'})}catch(e){}})();"#);
         js
     }
 
@@ -589,5 +589,14 @@ mod tests {
         let status = state.get_shield_status(None, Some("tab-1"));
         assert_eq!(status.total_blocked, 2);
         assert_eq!(status.active_tab_blocked, 2);
+    }
+
+    #[test]
+    fn test_shield_init_script_is_well_formed_js() {
+        let script = AdblockInner::build_shield_init_script(true);
+        assert!(script.starts_with("(function(){try{var _p=["));
+        assert!(script.ends_with("})();"));
+        assert!(script.contains("}catch(e){}})();"));
+        assert!(AdblockInner::build_shield_init_script(false).is_empty());
     }
 }

@@ -11,20 +11,18 @@
   --accent-glow: rgba(99, 102, 241, 0.15);
 }
 
-* { margin: 0; padding: 0; box-sizing: border-box; }
+@layer base {
+  html, body, #root {
+    height: 100%;
+    width: 100%;
+    overflow: hidden;
+    background: var(--bg-primary);
+    color: var(--text-primary);
+  }
 
-html, body, #root {
-  height: 100%;
-  width: 100%;
-  margin: 0;
-  padding: 0;
-  overflow: hidden;
-  background: var(--bg-primary);
-  color: var(--text-primary);
-}
-
-body {
-  font-family: "Inter", system-ui, -apple-system, sans-serif;
+  body {
+    font-family: "Inter", system-ui, -apple-system, sans-serif;
+  }
 }
 
 .glass {

@@ -32,10 +32,12 @@ fn get_app_info() -> Value {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    eprintln!("[boot] parikaram::run() starting");
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
+            eprintln!("[boot] setup() starting");
             let data_dir = app
                 .path()
                 .app_data_dir()
@@ -144,11 +146,9 @@ pub fn run() {
             app.manage(browser_state);
             app.manage(adblock::AdblockState(Default::default()));
             app.manage(ai::AiState::default());
+            eprintln!("[boot] setup() finished");
             Ok(())
         })
-        .manage(browser::BrowserState(Default::default()))
-        .manage(adblock::AdblockState(Default::default()))
-        .manage(ai::AiState::default())
         .invoke_handler(tauri::generate_handler![
             get_app_info,
             // Browser commands

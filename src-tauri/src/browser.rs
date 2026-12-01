@@ -106,8 +106,9 @@ impl Default for BrowserInner {
             color: "#6366f1".to_string(),
         };
         let sid = personal.id.clone();
+        let tid = uuid::Uuid::new_v4().to_string();
         let welcome_tab = TabInfo {
-            id: uuid::Uuid::new_v4().to_string(),
+            id: tid.clone(),
             space_id: sid.clone(),
             title: "Welcome to Parikaram".to_string(),
             url: "https://example.com".to_string(),
@@ -119,7 +120,7 @@ impl Default for BrowserInner {
             spaces: vec![personal],
             active_space_id: sid,
             tabs: vec![welcome_tab],
-            active_tab_id: Some(uuid::Uuid::new_v4().to_string()),
+            active_tab_id: Some(tid),
             split_tab_id: None,
             viewport: ViewportBounds {
                 x: 0.0,
@@ -177,7 +178,20 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
     use tauri::webview::WebviewBuilder;
     use tauri::{LogicalPosition, LogicalSize, Rect, WebviewUrl};
 
+    // Commands run concurrently, so two syncs can both observe "no webview yet"
+    // and race into add_child. Serialize the whole sync to keep it idempotent.
+    static SYNC_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _sync_guard = SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    eprintln!(
+        "[sync] active_tab={:?} vp={:?} overlay_hidden={} tabs={}",
+        snap.active_tab_id,
+        snap.viewport,
+        snap.overlay_hidden,
+        snap.tabs.len()
+    );
     let Some(window) = app.get_window("main") else {
+        eprintln!("[sync] no window main!");
         return;
     };
     let (primary_rect, split_rect) =
@@ -234,13 +248,16 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
                     .url
                     .parse()
                     .unwrap_or_else(|_| "https://example.com".parse().unwrap());
-                let _ = window.add_child(
+                eprintln!("[sync] calling add_child for {}", label);
+                match window.add_child(
                     WebviewBuilder::new(&label, WebviewUrl::External(parsed_url))
-                        .auto_resize()
                         .initialization_script(&shield_script),
                     LogicalPosition::new(primary_rect.x, primary_rect.y),
                     LogicalSize::new(primary_rect.width, primary_rect.height),
-                );
+                ) {
+                    Ok(_) => eprintln!("[sync] add_child OK for {}", label),
+                    Err(e) => eprintln!("Failed to add primary child webview {}: {}", label, e),
+                }
             }
         } else {
             if let Some(wv) = app.get_webview(&format!("tab-{}", aid)) {
@@ -270,16 +287,17 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
                         .url
                         .parse()
                         .unwrap_or_else(|_| "https://example.com".parse().unwrap());
-                    let _ = window.add_child(
+                    if let Err(e) = window.add_child(
                         WebviewBuilder::new(
                             format!("tab-{}", sid),
                             WebviewUrl::External(parsed_url),
                         )
-                        .auto_resize()
                         .initialization_script(&shield_script),
                         LogicalPosition::new(rr.x, rr.y),
                         LogicalSize::new(rr.width, rr.height),
-                    );
+                    ) {
+                        eprintln!("Failed to add split child webview tab-{}: {}", sid, e);
+                    }
                 }
             }
         } else {
@@ -305,15 +323,10 @@ fn sync_native_webviews(_app: &AppHandle, _snap: &BrowserSnapshot) {}
 
 macro_rules! sync_and_snapshot {
     ($app:expr, $state:expr) => {{
-        let snap = BrowserSnapshot {
-            spaces: $state.0.lock().unwrap().spaces.clone(),
-            active_space_id: $state.0.lock().unwrap().active_space_id.clone(),
-            tabs: $state.0.lock().unwrap().tabs.clone(),
-            active_tab_id: $state.0.lock().unwrap().active_tab_id.clone(),
-            split_tab_id: $state.0.lock().unwrap().split_tab_id.clone(),
-            viewport: $state.0.lock().unwrap().viewport.clone(),
-            overlay_hidden: $state.0.lock().unwrap().overlay_hidden,
-        };
+        // snapshot() takes a single lock guard. Locking the same std::sync::Mutex
+        // once per field would deadlock, because every guard lives until the end
+        // of the struct literal's statement.
+        let snap = $state.snapshot();
         #[cfg(desktop)]
         sync_native_webviews($app, &snap);
         serde_json::to_value(snap).map_err(|e| e.to_string())
@@ -322,6 +335,7 @@ macro_rules! sync_and_snapshot {
 
 #[tauri::command]
 pub async fn list_tabs(state: tauri::State<'_, BrowserState>) -> Result<serde_json::Value, String> {
+    eprintln!("[cmd] list_tabs called");
     serde_json::to_value(state.snapshot()).map_err(|e| e.to_string())
 }
 
@@ -357,17 +371,21 @@ pub async fn switch_space(
 ) -> Result<serde_json::Value, String> {
     let mut inner = state.0.lock().map_err(|e| e.to_string())?;
     inner.active_space_id = space_id.clone();
+    inner.active_tab_id = None;
+    inner.split_tab_id = None;
     for t in &mut inner.tabs {
-        if t.is_active && t.space_id != space_id {
-            t.is_active = false
+        if t.is_active {
+            t.is_active = false;
         }
     }
-    for t in &mut inner.tabs {
-        if t.space_id == space_id && !t.pinned {
-            t.is_active = true;
-            inner.active_tab_id = Some(t.id.clone());
-            break;
-        }
+    if let Some(pos) = inner
+        .tabs
+        .iter()
+        .position(|t| t.space_id == space_id && !t.pinned)
+        .or_else(|| inner.tabs.iter().position(|t| t.space_id == space_id))
+    {
+        inner.tabs[pos].is_active = true;
+        inner.active_tab_id = Some(inner.tabs[pos].id.clone());
     }
     drop(inner);
     persist_workspace(&store, &state).ok();
@@ -511,7 +529,7 @@ pub async fn navigate_tab(
 
     #[cfg(desktop)]
     {
-        let new_url: tauri::Url = normalize_input_to_url(&input)
+        let new_url: tauri::Url = final_url
             .parse()
             .unwrap_or_else(|_| "https://example.com".parse().unwrap());
         if let Some(wv) = app.get_webview(&format!("tab-{}", tab_id)) {
@@ -545,6 +563,7 @@ pub async fn set_viewport_bounds(
     state: tauri::State<'_, BrowserState>,
     bounds: ViewportBounds,
 ) -> Result<serde_json::Value, String> {
+    eprintln!("[cmd] set_viewport_bounds: {:?}", bounds);
     let mut inner = state.0.lock().map_err(|e| e.to_string())?;
     inner.viewport = bounds.clone();
     drop(inner);
@@ -680,7 +699,10 @@ mod tests {
         let state = BrowserState::default();
         let snap = state.snapshot();
         assert_eq!(snap.tabs.len(), 1);
-        assert!(snap.active_tab_id.is_some());
+        assert_eq!(
+            snap.active_tab_id.as_deref(),
+            Some(snap.tabs[0].id.as_str())
+        );
     }
 
     #[test]

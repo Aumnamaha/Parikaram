@@ -71,7 +71,7 @@ export function ProfileSwitcher({
 
       {isOpen && (
         <div
-          className="absolute bottom-full left-3 mb-2 w-56 bg-[var(--bg-secondary)] border border-[var(--border-subtle)] rounded-xl shadow-xl overflow-hidden z-50"
+          className="absolute bottom-full left-2 right-2 mb-2 bg-[var(--bg-secondary)] border border-[var(--border-subtle)] rounded-xl shadow-xl overflow-hidden z-50"
           style={{ WebkitAppRegion: "no-drag" } as DragRegionStyle}
         >
           <div className="max-h-48 overflow-y-auto py-1">

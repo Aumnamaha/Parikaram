@@ -421,49 +421,77 @@ pub async fn switch_profile(
         for s in &spaces_json {
             browser_inner.spaces.push(crate::browser::Space {
                 id: s["id"].as_str().unwrap_or("").to_string(),
-                name: s["name"].as_str().unwrap_or("").to_string(),
+                name: s["name"].as_str().unwrap_or("Personal").to_string(),
                 icon: s["icon"].as_str().unwrap_or("folder").to_string(),
                 color: s["color"].as_str().unwrap_or("#6366f1").to_string(),
             });
         }
+        if browser_inner.spaces.is_empty() {
+            browser_inner.spaces.push(crate::browser::Space {
+                id: "space-personal".to_string(),
+                name: "Personal".to_string(),
+                icon: "folder".to_string(),
+                color: "#6366f1".to_string(),
+            });
+        }
+        browser_inner.active_space_id = browser_inner.spaces[0].id.clone();
+        browser_inner.active_tab_id = None;
+        browser_inner.split_tab_id = None;
 
         for t in &tabs_json {
+            let id = t["id"].as_str().unwrap_or("");
+            let space_id = t["space_id"].as_str().unwrap_or("");
+            let resolved_space_id = if browser_inner.spaces.iter().any(|s| s.id == space_id) {
+                space_id.to_string()
+            } else {
+                browser_inner.active_space_id.clone()
+            };
             browser_inner.tabs.push(crate::browser::TabInfo {
-                id: uuid::Uuid::new_v4().to_string(),
-                space_id: "space-personal".to_string(),
+                id: if id.is_empty() {
+                    uuid::Uuid::new_v4().to_string()
+                } else {
+                    id.to_string()
+                },
+                space_id: resolved_space_id,
                 title: t["title"].as_str().unwrap_or("Untitled").to_string(),
                 url: t["url"]
                     .as_str()
                     .unwrap_or("https://example.com")
                     .to_string(),
-                pinned: false,
+                pinned: t["pinned"].as_bool().unwrap_or(false),
                 is_active: false,
                 is_loading: false,
             });
         }
 
-        if let Some(t) = browser_inner.tabs.iter_mut().find(|t| !t.pinned) {
-            t.is_active = true;
-            browser_inner.active_tab_id = Some(t.id.clone());
-        } else if let Some(t) = browser_inner.tabs.first() {
-            browser_inner.active_tab_id = Some(t.id.clone());
+        let active_space = browser_inner.active_space_id.clone();
+        let active_index = browser_inner
+            .tabs
+            .iter()
+            .position(|t| t.space_id == active_space && !t.pinned)
+            .or_else(|| browser_inner.tabs.iter().position(|t| !t.pinned))
+            .or_else(|| (!browser_inner.tabs.is_empty()).then_some(0));
+
+        if let Some(index) = active_index {
+            let id = browser_inner.tabs[index].id.clone();
+            browser_inner.tabs[index].is_active = true;
+            browser_inner.active_tab_id = Some(id);
+        } else {
+            let tid = uuid::Uuid::new_v4().to_string();
+            browser_inner.tabs.push(crate::browser::TabInfo {
+                id: tid.clone(),
+                space_id: active_space,
+                title: "Welcome to Parikaram".to_string(),
+                url: "https://example.com".to_string(),
+                pinned: false,
+                is_active: true,
+                is_loading: false,
+            });
+            browser_inner.active_tab_id = Some(tid);
         }
     }
 
-    let snap = crate::browser::BrowserSnapshot {
-        spaces: browser.0.lock().unwrap().spaces.clone(),
-        active_space_id: "space-personal".to_string(),
-        tabs: browser.0.lock().unwrap().tabs.clone(),
-        active_tab_id: browser.0.lock().unwrap().active_tab_id.clone(),
-        split_tab_id: None,
-        viewport: crate::browser::ViewportBounds {
-            x: 0.0,
-            y: 0.0,
-            width: 1360.0,
-            height: 860.0,
-        },
-        overlay_hidden: false,
-    };
+    let snap = browser.snapshot();
 
     #[cfg(desktop)]
     crate::browser::sync_native_webviews(&app, &snap);
