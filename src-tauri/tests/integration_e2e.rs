@@ -33,6 +33,8 @@ fn e2e_browser_and_store_profile_tab_lifecycle() {
             pinned: false,
             is_active: true,
             is_loading: false,
+            last_active_at: 0,
+            is_sleeping: false,
         });
     }
 

@@ -3,6 +3,8 @@
 pub mod adblock;
 pub mod ai;
 pub mod browser;
+pub mod permissions;
+pub mod request_guard;
 pub mod store;
 
 use serde_json::Value;
@@ -105,6 +107,8 @@ pub fn run() {
                     pinned: t["pinned"].as_bool().unwrap_or(false),
                     is_active: false,
                     is_loading: false,
+                    last_active_at: store::chrono_utc_ms(),
+                    is_sleeping: false,
                 });
             }
 
@@ -133,6 +137,8 @@ pub fn run() {
                     pinned: false,
                     is_active: true,
                     is_loading: false,
+                    last_active_at: store::chrono_utc_ms(),
+                    is_sleeping: false,
                 });
                 browser_inner.active_tab_id = Some(tid);
             }
@@ -142,20 +148,14 @@ pub fn run() {
             app.manage(store);
             app.manage(browser_state);
             app.manage(adblock::AdblockState(Default::default()));
+            app.manage(permissions::PermissionState::default());
             app.manage(ai::AiState::default());
-
             #[cfg(desktop)]
-            {
-                let app_handle = app.handle().clone();
-                std::thread::spawn(move || loop {
-                    std::thread::sleep(std::time::Duration::from_secs(30));
-                    if app_handle.get_window("main").is_none() {
-                        break;
-                    }
-                    browser::prune_inactive_webviews(&app_handle);
-                });
-            }
+            app.manage(browser::DownloadState::default());
 
+            // Tab sleeping is driven by the renderer's 60s sweeper instead of a
+            // background thread, so hibernation pauses while the window is
+            // unfocused or minimised.
             eprintln!("[boot] setup() finished");
             Ok(())
         })
@@ -176,6 +176,10 @@ pub fn run() {
             browser::reload_tab,
             browser::go_back_tab,
             browser::go_forward_tab,
+            browser::find_in_page,
+            browser::clear_find_in_page,
+            browser::sleep_tab,
+            browser::sweep_idle_tabs,
             // Store commands
             store::list_profiles,
             store::create_profile,
@@ -193,12 +197,22 @@ pub fn run() {
             store::upsert_task,
             store::toggle_task,
             store::delete_task,
+            // Download manager commands
+            store::list_downloads,
+            store::clear_downloads,
+            store::reveal_download,
+            store::open_download,
             // Ad blocker commands
             adblock::get_shield_status,
             adblock::toggle_global_shield,
             adblock::toggle_domain_shield,
             adblock::add_custom_filter_rule,
             adblock::reset_shield_stats,
+            // Site permission commands
+            permissions::list_pending_permissions,
+            permissions::respond_to_permission,
+            store::list_site_permissions,
+            store::revoke_site_permission,
             // Canvas commands
             store::list_canvas_nodes,
             store::upsert_canvas_node,

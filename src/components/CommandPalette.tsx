@@ -8,6 +8,7 @@ import {
   SplitSquareHorizontal,
   Sparkles,
   Layers,
+  Moon,
   Clock,
   Maximize2,
   PanelLeft,
@@ -18,6 +19,7 @@ import {
 import type { BrowserSnapshot } from "../types/browser";
 import type { HistoryEntry, BookmarkEntry } from "../types/store";
 import { getHost } from "../lib/url";
+import { isStartUrl } from "../lib/start-page";
 import { fuzzyScore } from "../lib/fuzzy";
 import { isThemeId, THEMES, type ThemeId } from "../lib/theme";
 import { ShortcutBadge } from "./ShortcutBadge";
@@ -49,6 +51,7 @@ type ActionType =
   | "toggleWorkMode"
   | "toggleZen"
   | "toggleSidebar"
+  | "sleepTab"
   | "setTheme"
   | "createTab"
   | "createSpace";
@@ -223,6 +226,18 @@ export function CommandPalette({
       },
     );
 
+    if (activeTab && !isStartUrl(activeTab.url)) {
+      raw.push({
+        id: "sleep-tab",
+        group: "Actions",
+        label: "Sleep This Tab",
+        subtitle: `Hibernate ${getHost(activeTab.url) || "the current page"} and free its memory`,
+        icon: <Moon size={14} />,
+        actionType: "sleepTab",
+        keywords: "sleep hibernate suspend discard memory ram idle tab",
+      });
+    }
+
     if (activeTab) {
       raw.push({
         id: "ai-ask",
@@ -327,6 +342,11 @@ export function CommandPalette({
         break;
       case "toggleSidebar":
         onToggleSidebar();
+        break;
+      case "sleepTab":
+        await invoke("sleep_tab", { label: `tab-${snap?.active_tab_id}` })
+          .then(onRefresh)
+          .catch(console.error);
         break;
       case "setTheme":
         if (isThemeId(item.payload ?? null)) onThemeChange(item.payload as ThemeId);

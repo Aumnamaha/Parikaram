@@ -5,6 +5,7 @@ import {
   ChevronRight,
   Plus,
   Pin,
+  Moon,
   X,
   SplitSquareHorizontal,
   Folder,
@@ -195,7 +196,7 @@ export function Sidebar({
                 tab.is_active
                   ? "bg-[var(--glass)] text-[var(--text-primary)] shadow-[inset_0_0_0_1px_var(--stroke)]"
                   : "text-[var(--text-secondary)] hover:bg-[var(--glass-hover)]"
-              }`}
+              } ${tab.isSleeping ? "opacity-50" : ""}`}
             >
               <TabFavicon url={tab.url} />
             </button>
@@ -327,14 +328,14 @@ export function Sidebar({
               {pinnedTabs.map((tab) => (
                 <div
                   key={tab.id}
-                  className="group flex max-w-full items-center gap-1.5 rounded-lg border border-[var(--stroke-soft)] bg-[var(--glass-quiet)] px-1.5 py-1 text-[10.5px] text-[var(--text-secondary)] transition-colors hover:border-[var(--stroke)] hover:text-[var(--text-primary)]"
+                  className={`group flex max-w-full items-center gap-1.5 rounded-lg border border-[var(--stroke-soft)] bg-[var(--glass-quiet)] px-1.5 py-1 text-[10.5px] text-[var(--text-secondary)] transition-colors hover:border-[var(--stroke)] hover:text-[var(--text-primary)] ${tab.isSleeping ? "opacity-55" : ""}`}
                 >
                   <button
                     onClick={() => invoke("activate_tab", { tabId: tab.id }).then(onRefresh).catch(console.error)}
                     className="flex min-w-0 items-center gap-1.5"
-                    title={tab.title}
+                    title={tab.isSleeping ? `${tab.title} (sleeping)` : tab.title}
                   >
-                    <TabFavicon url={tab.url} />
+                    {tab.isSleeping ? <Moon size={10} aria-hidden="true" /> : <TabFavicon url={tab.url} />}
                     <span className="max-w-24 truncate">{tab.title}</span>
                   </button>
                   <button
@@ -365,10 +366,20 @@ export function Sidebar({
               <div
                 key={tab.id}
                 data-active={tab.is_active}
-                className="tab-card group"
+                data-sleeping={tab.isSleeping}
+                className={`tab-card group ${tab.isSleeping ? "opacity-55" : ""}`}
                 style={{ "--tab-accent": accent } as CSSProperties}
               >
-                <TabFavicon url={tab.url} />
+                {tab.isSleeping ? (
+                  <span
+                    className="flex h-3 w-3 flex-shrink-0 items-center justify-center text-[var(--text-muted)]"
+                    title="Sleeping — wakes instantly on click"
+                  >
+                    <Moon size={10} />
+                  </span>
+                ) : (
+                  <TabFavicon url={tab.url} />
+                )}
                 <button
                   onClick={() => invoke("activate_tab", { tabId: tab.id }).then(onRefresh).catch(console.error)}
                   aria-current={tab.is_active ? "page" : undefined}
@@ -382,7 +393,7 @@ export function Sidebar({
                     {tab.title || "Untitled"}
                   </span>
                   <span className="mono block truncate text-[9px] text-[var(--text-muted)]">
-                    {tabSubtitle(tab.url)}
+                    {tab.isSleeping ? "sleeping" : tabSubtitle(tab.url)}
                   </span>
                 </button>
 
@@ -402,6 +413,15 @@ export function Sidebar({
                     className="flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--glass-hover)] hover:text-[var(--text-primary)]"
                   >
                     <Pin size={10} />
+                  </button>
+                  <button
+                    onClick={() => invoke("sleep_tab", { label: `tab-${tab.id}` }).then(onRefresh).catch(console.error)}
+                    disabled={tab.is_active}
+                    aria-label={`Sleep ${tab.title}`}
+                    title={tab.is_active ? "Switch to another tab to hibernate this one" : "Sleep — free RAM, keep the tab"}
+                    className="flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--glass-hover)] hover:text-[var(--text-primary)] disabled:opacity-30 disabled:hover:bg-transparent"
+                  >
+                    <Moon size={10} />
                   </button>
                   <button
                     onClick={() => invoke("close_tab", { tabId: tab.id }).then(onRefresh).catch(console.error)}

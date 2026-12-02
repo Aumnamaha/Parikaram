@@ -52,6 +52,21 @@ pub struct TaskEntry {
     pub created_at: i64,
 }
 
+/// One row of download history. Serialized camelCase because the React shell
+/// reads `fileName` / `destinationPath` directly from the emitted events.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadRecord {
+    pub id: String,
+    pub profile_id: String,
+    pub file_name: String,
+    pub url: String,
+    pub destination_path: String,
+    /// `in_progress`, `completed` or `failed`.
+    pub status: String,
+    pub created_at: i64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CanvasNodeRecord {
     pub id: String,
@@ -78,7 +93,20 @@ pub struct CanvasEdgeRecord {
     pub label: Option<String>,
 }
 
-fn chrono_utc_ms() -> i64 {
+/// One saved site permission decision. The composite key keeps every profile
+/// strictly isolated: the same site can be allowed in one profile and denied in
+/// another.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SitePermissionRecord {
+    pub profile_id: String,
+    pub origin: String,
+    pub permission: String,
+    /// `allow` or `deny`.
+    pub decision: String,
+    pub updated_at: i64,
+}
+
+pub(crate) fn chrono_utc_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -144,6 +172,18 @@ impl StoreInner {
             CREATE TABLE IF NOT EXISTS canvas_edges (
                 id TEXT PRIMARY KEY, profile_id TEXT NOT NULL, space_id TEXT NOT NULL,
                 source_id TEXT NOT NULL, target_id TEXT NOT NULL, label TEXT
+            );
+            CREATE TABLE IF NOT EXISTS downloads (
+                id TEXT PRIMARY KEY, profile_id TEXT NOT NULL,
+                file_name TEXT NOT NULL, url TEXT NOT NULL,
+                destination_path TEXT NOT NULL, status TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS site_permissions (
+                profile_id TEXT NOT NULL, origin TEXT NOT NULL,
+                permission TEXT NOT NULL, decision TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (profile_id, origin, permission)
             );",
         )?;
 
@@ -287,6 +327,149 @@ impl StoreInner {
 
         Ok((spaces, tabs))
     }
+
+    fn save_download(&self, record: &DownloadRecord) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO downloads \
+                 (id, profile_id, file_name, url, destination_path, status, created_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                rusqlite::params![
+                    &record.id,
+                    &record.profile_id,
+                    &record.file_name,
+                    &record.url,
+                    &record.destination_path,
+                    &record.status,
+                    record.created_at,
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn update_download(
+        &self,
+        id: &str,
+        status: &str,
+        destination_path: Option<&str>,
+    ) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE downloads SET status=?2, destination_path=COALESCE(?3, destination_path) WHERE id=?1",
+                rusqlite::params![id, status, destination_path],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn list_downloads(
+        &self,
+        profile_id: &str,
+        limit: usize,
+    ) -> Result<Vec<DownloadRecord>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, profile_id, file_name, url, destination_path, status, created_at \
+                 FROM downloads WHERE profile_id=?1 ORDER BY created_at DESC LIMIT ?2",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(rusqlite::params![profile_id, limit as i64], |r| {
+                Ok(DownloadRecord {
+                    id: r.get::<_, String>(0)?,
+                    profile_id: r.get::<_, String>(1)?,
+                    file_name: r.get::<_, String>(2)?,
+                    url: r.get::<_, String>(3)?,
+                    destination_path: r.get::<_, String>(4)?,
+                    status: r.get::<_, String>(5)?,
+                    created_at: r.get::<_, i64>(6)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let records = rows
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        Ok(records)
+    }
+
+    fn site_permission(
+        &self,
+        profile_id: &str,
+        origin: &str,
+        permission: &str,
+    ) -> Result<Option<String>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT decision FROM site_permissions \
+                 WHERE profile_id=?1 AND origin=?2 AND permission=?3",
+            )
+            .map_err(|e| e.to_string())?;
+        match stmt.query_row(rusqlite::params![profile_id, origin, permission], |row| {
+            row.get::<_, String>(0)
+        }) {
+            Ok(decision) => Ok(Some(decision)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            // A broken read must not look like "no decision", or the prompt
+            // would reopen every time the page asks.
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    fn save_site_permission(&self, record: &SitePermissionRecord) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT INTO site_permissions (profile_id, origin, permission, decision, updated_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5) \
+                 ON CONFLICT(profile_id, origin, permission) \
+                 DO UPDATE SET decision=?4, updated_at=?5",
+                rusqlite::params![
+                    &record.profile_id,
+                    &record.origin,
+                    &record.permission,
+                    &record.decision,
+                    record.updated_at,
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn list_site_permissions(&self, profile_id: &str) -> Result<Vec<SitePermissionRecord>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT profile_id, origin, permission, decision, updated_at \
+                 FROM site_permissions WHERE profile_id=?1 ORDER BY origin, permission",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(rusqlite::params![profile_id], |row| {
+                Ok(SitePermissionRecord {
+                    profile_id: row.get::<_, String>(0)?,
+                    origin: row.get::<_, String>(1)?,
+                    permission: row.get::<_, String>(2)?,
+                    decision: row.get::<_, String>(3)?,
+                    updated_at: row.get::<_, i64>(4)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
+    /// Drops every saved permission of a site.
+    fn revoke_site_permissions(&self, profile_id: &str, origin: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "DELETE FROM site_permissions WHERE profile_id=?1 AND origin=?2",
+                rusqlite::params![profile_id, origin],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
 }
 
 pub struct StoreState(pub Mutex<StoreInner>);
@@ -344,6 +527,76 @@ impl StoreState {
         &self,
     ) -> Result<(Vec<serde_json::Value>, Vec<serde_json::Value>), String> {
         self.0.lock().unwrap().load_workspace_snapshot()
+    }
+
+    pub fn active_profile_id(&self) -> String {
+        self.0
+            .lock()
+            .map(|guard| guard.active_profile_id.clone())
+            .unwrap_or_else(|_| "default".to_string())
+    }
+
+    pub fn record_download(&self, record: &DownloadRecord) -> Result<(), String> {
+        self.0
+            .lock()
+            .map_err(|e| e.to_string())?
+            .save_download(record)
+    }
+
+    pub fn finish_download(
+        &self,
+        id: &str,
+        status: &str,
+        destination_path: Option<&str>,
+    ) -> Result<(), String> {
+        self.0
+            .lock()
+            .map_err(|e| e.to_string())?
+            .update_download(id, status, destination_path)
+    }
+
+    pub fn site_permission(
+        &self,
+        profile_id: &str,
+        origin: &str,
+        permission: &str,
+    ) -> Result<Option<String>, String> {
+        self.0
+            .lock()
+            .map_err(|e| e.to_string())?
+            .site_permission(profile_id, origin, permission)
+    }
+
+    pub fn set_site_permission(
+        &self,
+        profile_id: &str,
+        origin: &str,
+        permission: &str,
+        decision: &str,
+    ) -> Result<(), String> {
+        let record = SitePermissionRecord {
+            profile_id: profile_id.to_string(),
+            origin: origin.to_string(),
+            permission: permission.to_string(),
+            decision: decision.to_string(),
+            updated_at: chrono_utc_ms(),
+        };
+        self.0
+            .lock()
+            .map_err(|e| e.to_string())?
+            .save_site_permission(&record)
+    }
+
+    pub fn list_site_permissions(&self) -> Result<Vec<SitePermissionRecord>, String> {
+        let guard = self.0.lock().map_err(|e| e.to_string())?;
+        let profile_id = guard.active_profile_id.clone();
+        guard.list_site_permissions(&profile_id)
+    }
+
+    pub fn revoke_site_permissions(&self, origin: &str) -> Result<(), String> {
+        let guard = self.0.lock().map_err(|e| e.to_string())?;
+        let profile_id = guard.active_profile_id.clone();
+        guard.revoke_site_permissions(&profile_id, origin)
     }
 }
 
@@ -461,6 +714,8 @@ pub async fn switch_profile(
                 pinned: t["pinned"].as_bool().unwrap_or(false),
                 is_active: false,
                 is_loading: false,
+                last_active_at: chrono_utc_ms(),
+                is_sleeping: false,
             });
         }
 
@@ -475,6 +730,9 @@ pub async fn switch_profile(
         if let Some(index) = active_index {
             let id = browser_inner.tabs[index].id.clone();
             browser_inner.tabs[index].is_active = true;
+            // The tab this profile opens on is never hibernated.
+            browser_inner.tabs[index].is_sleeping = false;
+            browser_inner.tabs[index].last_active_at = chrono_utc_ms();
             browser_inner.active_tab_id = Some(id);
         } else {
             let tid = uuid::Uuid::new_v4().to_string();
@@ -486,6 +744,8 @@ pub async fn switch_profile(
                 pinned: false,
                 is_active: true,
                 is_loading: false,
+                last_active_at: chrono_utc_ms(),
+                is_sleeping: false,
             });
             browser_inner.active_tab_id = Some(tid);
         }
@@ -595,6 +855,21 @@ pub async fn clear_history(state: tauri::State<'_, StoreState>) -> Result<(), St
         )
         .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+#[tauri::command]
+pub async fn list_site_permissions(
+    state: tauri::State<'_, StoreState>,
+) -> Result<Vec<SitePermissionRecord>, String> {
+    state.list_site_permissions()
+}
+
+#[tauri::command]
+pub async fn revoke_site_permission(
+    state: tauri::State<'_, StoreState>,
+    origin: String,
+) -> Result<(), String> {
+    state.revoke_site_permissions(&origin)
 }
 
 #[tauri::command]
@@ -1012,6 +1287,134 @@ pub async fn delete_canvas_edge(
     list_canvas_edges(state, space_id).await
 }
 
+// ── Download manager commands ──────────────────────────────────
+
+#[tauri::command]
+pub async fn list_downloads(
+    state: tauri::State<'_, StoreState>,
+) -> Result<Vec<DownloadRecord>, String> {
+    let guard = state.0.lock().map_err(|e| e.to_string())?;
+    let profile_id = guard.active_profile_id.clone();
+    guard.list_downloads(&profile_id, 100)
+}
+
+#[tauri::command]
+pub async fn clear_downloads(
+    state: tauri::State<'_, StoreState>,
+) -> Result<Vec<DownloadRecord>, String> {
+    {
+        let guard = state.0.lock().map_err(|e| e.to_string())?;
+        // In-flight downloads stay visible until they report a final status.
+        guard
+            .conn
+            .execute(
+                "DELETE FROM downloads WHERE profile_id=?1 AND status<>'in_progress'",
+                rusqlite::params![&guard.active_profile_id],
+            )
+            .map_err(|e| e.to_string())?;
+    }
+    list_downloads(state).await
+}
+
+#[tauri::command]
+pub async fn reveal_download(
+    state: tauri::State<'_, StoreState>,
+    path: String,
+) -> Result<(), String> {
+    ensure_known_download(&state, &path)?;
+    reveal_in_file_manager(&path)
+}
+
+#[tauri::command]
+pub async fn open_download(
+    state: tauri::State<'_, StoreState>,
+    path: String,
+) -> Result<(), String> {
+    ensure_known_download(&state, &path)?;
+    open_in_default_app(&path)
+}
+
+/// The renderer only ever echoes back a path it read from the download list, so
+/// anything else is treated as forged and refused before touching the OS.
+fn ensure_known_download(state: &tauri::State<'_, StoreState>, path: &str) -> Result<(), String> {
+    if path.trim().is_empty() {
+        return Err("Missing download path".to_string());
+    }
+    let guard = state.0.lock().map_err(|e| e.to_string())?;
+    let count: i64 = guard
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM downloads WHERE profile_id=?1 AND destination_path=?2",
+            rusqlite::params![&guard.active_profile_id, path],
+            |row| row.get::<_, i64>(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if count == 0 {
+        return Err("Unknown download path".to_string());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn reveal_in_file_manager(path: &str) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    std::process::Command::new("explorer")
+        .raw_arg(format!("/select,\"{path}\""))
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(target_os = "macos")]
+fn reveal_in_file_manager(path: &str) -> Result<(), String> {
+    std::process::Command::new("open")
+        .args(["-R", path])
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn reveal_in_file_manager(path: &str) -> Result<(), String> {
+    let directory = std::path::Path::new(path)
+        .parent()
+        .map(|parent| parent.to_path_buf())
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    std::process::Command::new("xdg-open")
+        .arg(directory)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(target_os = "windows")]
+fn open_in_default_app(path: &str) -> Result<(), String> {
+    // `start` is a cmd builtin; the empty argument supplies the window title.
+    std::process::Command::new("cmd")
+        .args(["/C", "start", "", path])
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(target_os = "macos")]
+fn open_in_default_app(path: &str) -> Result<(), String> {
+    std::process::Command::new("open")
+        .arg(path)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn open_in_default_app(path: &str) -> Result<(), String> {
+    std::process::Command::new("xdg-open")
+        .arg(path)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 // ── Unit Tests ──────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -1036,6 +1439,60 @@ mod tests {
             )
             .unwrap();
         assert_eq!(cnt, 1);
+    }
+
+    #[test]
+    fn test_downloads_table_roundtrip_and_clear() {
+        let store = make_store().expect("failed to create in-memory store");
+        let record = DownloadRecord {
+            id: "download-1".to_string(),
+            profile_id: "default".to_string(),
+            file_name: "report.pdf".to_string(),
+            url: "https://example.com/report.pdf".to_string(),
+            destination_path: "/tmp/report.pdf".to_string(),
+            status: "in_progress".to_string(),
+            created_at: 1,
+        };
+        store.record_download(&record).unwrap();
+        store
+            .finish_download("download-1", "completed", Some("/tmp/report.pdf"))
+            .unwrap();
+
+        let listed = store
+            .0
+            .lock()
+            .unwrap()
+            .list_downloads("default", 10)
+            .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].status, "completed");
+
+        let in_flight = DownloadRecord {
+            id: "download-2".to_string(),
+            status: "in_progress".to_string(),
+            created_at: 2,
+            ..record
+        };
+        store.record_download(&in_flight).unwrap();
+        {
+            let guard = store.0.lock().unwrap();
+            guard
+                .conn
+                .execute(
+                    "DELETE FROM downloads WHERE profile_id=?1 AND status<>'in_progress'",
+                    rusqlite::params!["default"],
+                )
+                .unwrap();
+        }
+
+        let listed = store
+            .0
+            .lock()
+            .unwrap()
+            .list_downloads("default", 10)
+            .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "download-2");
     }
 
     #[test]
@@ -1468,5 +1925,64 @@ mod tests {
                 .unwrap_or(0);
             assert_eq!(count, 1);
         }
+    }
+
+    #[test]
+    fn test_site_permissions_are_isolated_per_profile() {
+        let store = make_store().expect("failed to create in-memory store");
+        let origin = "https://meet.example.com";
+
+        assert_eq!(
+            store.site_permission("default", origin, "camera").unwrap(),
+            None
+        );
+        store
+            .set_site_permission("default", origin, "camera", "allow")
+            .expect("save failed");
+        assert_eq!(
+            store
+                .site_permission("default", origin, "camera")
+                .expect("read failed")
+                .as_deref(),
+            Some("allow")
+        );
+
+        // Each permission of a site keeps its own decision.
+        assert_eq!(
+            store
+                .site_permission("default", origin, "microphone")
+                .unwrap(),
+            None
+        );
+        // Nothing leaks into another profile.
+        assert_eq!(
+            store.site_permission("work", origin, "camera").unwrap(),
+            None
+        );
+
+        // The composite key updates in place instead of appending a row.
+        store
+            .set_site_permission("default", origin, "camera", "deny")
+            .expect("update failed");
+        {
+            let guard = store.0.lock().unwrap();
+            let count: i64 = guard
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM site_permissions WHERE profile_id=?1",
+                    rusqlite::params!["default"],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1);
+        }
+
+        store
+            .revoke_site_permissions(origin)
+            .expect("revoke failed");
+        assert_eq!(
+            store.site_permission("default", origin, "camera").unwrap(),
+            None
+        );
     }
 }

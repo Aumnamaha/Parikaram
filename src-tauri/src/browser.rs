@@ -21,6 +21,14 @@ pub struct TabInfo {
     pub pinned: bool,
     pub is_active: bool,
     pub is_loading: bool,
+    /// Epoch milliseconds of the last time this tab held a pane. Read by the
+    /// idle sweeper, so it is camelCase for the React shell.
+    #[serde(rename = "lastActiveAt")]
+    pub last_active_at: i64,
+    /// True once the child webview was destroyed to reclaim RAM. The tab keeps
+    /// its title, favicon and URL and is rebuilt on activation.
+    #[serde(rename = "isSleeping")]
+    pub is_sleeping: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -96,6 +104,60 @@ pub fn is_start_url(url: &str) -> bool {
     url.trim().eq_ignore_ascii_case(START_URL)
 }
 
+// ── Profile storage isolation ───────────────────────────────────
+
+/// Root folder holding one WebView storage tree per profile.
+pub const PROFILES_DIR: &str = "profiles";
+
+/// Reduces a profile id to a single safe path component. Ids are UUIDs or
+/// `default`, but they also arrive over IPC, so anything that could escape the
+/// profiles folder (`/`, `\\`, `..`) is flattened to `_`.
+pub fn sanitize_profile_id(profile_id: &str) -> String {
+    let cleaned: String = profile_id
+        .trim()
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || character == '-' || character == '_' {
+                character
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect();
+    if cleaned.trim_matches('_').is_empty() {
+        "profile".to_string()
+    } else {
+        cleaned
+    }
+}
+
+pub fn profiles_root(app: &AppHandle) -> std::path::PathBuf {
+    app.path()
+        .app_data_dir()
+        .unwrap_or_else(|_| std::env::temp_dir().join("parikaram"))
+        .join(PROFILES_DIR)
+}
+
+/// Pure path resolution, kept free of the app handle so it can be tested.
+pub fn profile_dir_in(root: &std::path::Path, profile_id: &str) -> std::path::PathBuf {
+    root.join(sanitize_profile_id(profile_id))
+}
+
+/// Creates the profile's storage folder on first use. Every child webview of the
+/// profile receives it as its `data_directory`, so cookies, localStorage and
+/// IndexedDB stay inside one profile and never leak into another.
+pub fn ensure_profile_data_dir(
+    app: &AppHandle,
+    profile_id: &str,
+) -> Result<std::path::PathBuf, String> {
+    let root = profiles_root(app);
+    std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    let directory = profile_dir_in(&root, profile_id);
+    std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
+    Ok(directory)
+}
+
 pub struct BrowserInner {
     pub spaces: Vec<Space>,
     pub active_space_id: String,
@@ -124,6 +186,8 @@ impl Default for BrowserInner {
             pinned: false,
             is_active: true,
             is_loading: false,
+            last_active_at: crate::store::chrono_utc_ms(),
+            is_sleeping: false,
         };
         Self {
             spaces: vec![personal],
@@ -205,78 +269,194 @@ fn track_tab_navigation(
     }
 }
 
+// ── Background tab sleeping ─────────────────────────────────────
+
+/// A tab that has not held a pane for this long is hibernated.
+pub const TAB_IDLE_SLEEP_MS: i64 = 10 * 60 * 1000;
+
+pub fn should_sleep_tab(idle_ms: i64) -> bool {
+    idle_ms >= TAB_IDLE_SLEEP_MS
+}
+
+/// Marks every unmounted, non-canvas tab idle for longer than the threshold as
+/// sleeping and returns the ids whose child webview must be destroyed. Mounted
+/// panes are never slept: they are what the user is looking at.
+pub fn mark_idle_tabs_asleep(inner: &mut BrowserInner, now: i64) -> Vec<String> {
+    let active = inner.active_tab_id.clone();
+    let split = inner.split_tab_id.clone();
+    let mut slept = Vec::new();
+    for tab in &mut inner.tabs {
+        let mounted =
+            active.as_deref() == Some(tab.id.as_str()) || split.as_deref() == Some(tab.id.as_str());
+        if mounted {
+            tab.last_active_at = now;
+            tab.is_sleeping = false;
+            continue;
+        }
+        if is_start_url(&tab.url) {
+            continue;
+        }
+        if !tab.is_sleeping && should_sleep_tab(now.saturating_sub(tab.last_active_at)) {
+            tab.is_sleeping = true;
+            slept.push(tab.id.clone());
+        }
+    }
+    slept
+}
+
 #[cfg(desktop)]
-fn prune_inactive_webviews_inner(app: &AppHandle, snap: &BrowserSnapshot) {
-    use std::collections::{HashMap, HashSet};
-    use std::sync::{Mutex, OnceLock};
-    use std::time::Instant;
+fn close_tab_webview(app: &AppHandle, tab_id: &str) {
+    if let Some(webview) = app.get_webview(&format!("tab-{tab_id}")) {
+        let _ = webview.close();
+    }
+}
 
-    static INACTIVE_SINCE: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
-    let inactive_since = INACTIVE_SINCE.get_or_init(Default::default);
-    let active_ids: HashSet<&str> = snap
-        .active_tab_id
-        .iter()
-        .chain(snap.split_tab_id.iter())
-        .map(String::as_str)
-        .collect();
-    let restorable_ids: HashSet<&str> = snap
-        .tabs
-        .iter()
-        .filter(|tab| !is_start_url(&tab.url))
-        .map(|tab| tab.id.as_str())
-        .collect();
-    let now = Instant::now();
-    let mut to_close = Vec::new();
+/// Downloads that were requested but have not reported a final status yet.
+/// WKWebView omits the saved path on `Finished`, so the request-time record is
+/// the only reliable destination on macOS.
+#[cfg(desktop)]
+#[derive(Default)]
+pub struct DownloadState(pub Mutex<Vec<crate::store::DownloadRecord>>);
 
-    if let Ok(mut inactive_since) = inactive_since.lock() {
-        inactive_since.retain(|id, _| restorable_ids.contains(id.as_str()));
-        for tab in &snap.tabs {
-            if is_start_url(&tab.url) || active_ids.contains(tab.id.as_str()) {
-                inactive_since.remove(&tab.id);
-                continue;
+#[cfg(desktop)]
+fn handle_download_event(app: &AppHandle, event: tauri::webview::DownloadEvent<'_>) -> bool {
+    use crate::store::{chrono_utc_ms, DownloadRecord, StoreState};
+    use tauri::Emitter;
+
+    match event {
+        tauri::webview::DownloadEvent::Requested { url, destination } => {
+            // Own the destination so every platform lands in the same folder,
+            // with a name that never silently overwrites an existing file.
+            let target = resolve_download_destination(app, &url, destination);
+            *destination = target.clone();
+            let record = DownloadRecord {
+                id: uuid::Uuid::new_v4().to_string(),
+                profile_id: app.state::<StoreState>().active_profile_id(),
+                file_name: target
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "download".to_string()),
+                url: url.to_string(),
+                destination_path: target.to_string_lossy().to_string(),
+                status: "in_progress".to_string(),
+                created_at: chrono_utc_ms(),
+            };
+
+            if let Err(error) = app.state::<StoreState>().record_download(&record) {
+                eprintln!("Failed to persist download: {error}");
             }
-            if app.get_webview(&format!("tab-{}", tab.id)).is_some() {
-                let since = inactive_since.entry(tab.id.clone()).or_insert(now);
-                if should_discard_inactive_webview(now.duration_since(*since)) {
-                    to_close.push(tab.id.clone());
+            if let Some(state) = app.try_state::<DownloadState>() {
+                if let Ok(mut pending) = state.0.lock() {
+                    pending.push(record.clone());
                 }
             }
+            let _ = app.emit("download:started", record);
+            true
         }
-    }
-
-    for tab_id in to_close {
-        if let Some(webview) = app.get_webview(&format!("tab-{tab_id}")) {
-            let _ = webview.close();
+        tauri::webview::DownloadEvent::Finished { url, path, success } => {
+            let pending = app.try_state::<DownloadState>().and_then(|state| {
+                state.0.lock().ok().and_then(|mut queue| {
+                    let index = queue.iter().rposition(|item| item.url == url.as_str())?;
+                    Some(queue.remove(index))
+                })
+            });
+            let Some(mut record) = pending else {
+                return true;
+            };
+            let saved_path = path
+                .map(|saved| saved.to_string_lossy().to_string())
+                .filter(|saved| !saved.is_empty());
+            record.status = if success { "completed" } else { "failed" }.to_string();
+            if let Some(saved) = saved_path {
+                record.destination_path = saved;
+            }
+            if let Err(error) = app.state::<StoreState>().finish_download(
+                &record.id,
+                &record.status,
+                Some(&record.destination_path),
+            ) {
+                eprintln!("Failed to update download: {error}");
+            }
+            let _ = app.emit("download:finished", record);
+            true
         }
+        _ => true,
     }
 }
 
 #[cfg(desktop)]
-fn should_discard_inactive_webview(elapsed: std::time::Duration) -> bool {
-    elapsed >= std::time::Duration::from_secs(10 * 60)
+fn resolve_download_destination(
+    app: &AppHandle,
+    url: &tauri::Url,
+    suggested: &std::path::Path,
+) -> std::path::PathBuf {
+    let file_name = suggested
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .or_else(|| {
+            url.path_segments()
+                .and_then(|mut segments| segments.next_back())
+                .map(|segment| segment.to_string())
+        })
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| "download".to_string());
+    let file_name = sanitize_file_name(&file_name);
+
+    let directory = app
+        .path()
+        .download_dir()
+        .ok()
+        .filter(|dir| dir.is_dir())
+        .or_else(|| app.path().app_data_dir().ok())
+        .unwrap_or_else(std::env::temp_dir);
+    std::fs::create_dir_all(&directory).ok();
+
+    unique_download_path(&directory, &file_name)
 }
 
 #[cfg(desktop)]
-pub(crate) fn prune_inactive_webviews(app: &AppHandle) {
-    let _sync_guard = WEBVIEW_SYNC_LOCK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    let Some(state) = app.try_state::<BrowserState>() else {
-        return;
-    };
-    let Ok(inner) = state.0.lock() else {
-        return;
-    };
-    let snap = BrowserSnapshot {
-        spaces: inner.spaces.clone(),
-        active_space_id: inner.active_space_id.clone(),
-        tabs: inner.tabs.clone(),
-        active_tab_id: inner.active_tab_id.clone(),
-        split_tab_id: inner.split_tab_id.clone(),
-        viewport: inner.viewport.clone(),
-        overlay_hidden: inner.overlay_hidden,
-    };
-    prune_inactive_webviews_inner(app, &snap);
+fn sanitize_file_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|character| match character {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            character if character.is_control() => '_',
+            character => character,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.').to_string();
+    if trimmed.is_empty() {
+        "download".to_string()
+    } else {
+        trimmed
+    }
+}
+
+#[cfg(desktop)]
+fn unique_download_path(directory: &std::path::Path, file_name: &str) -> std::path::PathBuf {
+    let candidate = directory.join(file_name);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let path = std::path::Path::new(file_name);
+    let stem = path
+        .file_stem()
+        .map(|value| value.to_string_lossy().to_string())
+        .unwrap_or_else(|| "download".to_string());
+    let extension = path
+        .extension()
+        .map(|value| value.to_string_lossy().to_string());
+    for index in 1..1000 {
+        let name = match &extension {
+            Some(extension) => format!("{stem} ({index}).{extension}"),
+            None => format!("{stem} ({index})"),
+        };
+        let candidate = directory.join(name);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    directory.join(format!("{stem}-{}", crate::store::chrono_utc_ms()))
 }
 
 #[cfg(desktop)]
@@ -301,6 +481,20 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
     };
     let (primary_rect, split_rect) =
         compute_pane_rects(&snap.viewport, snap.split_tab_id.is_some());
+
+    // Every webview of the active profile shares one data directory, so tabs see
+    // each other's cookies, and no other profile can read them.
+    let profile_id = app
+        .try_state::<crate::store::StoreState>()
+        .map(|store| store.active_profile_id())
+        .unwrap_or_else(|| "default".to_string());
+    let profile_dir = match ensure_profile_data_dir(app, &profile_id) {
+        Ok(directory) => Some(directory),
+        Err(error) => {
+            eprintln!("Profile storage unavailable for {profile_id}: {error}");
+            None
+        }
+    };
 
     // Build shield init script for child webviews
     let shield_script = crate::adblock::AdblockInner::build_shield_init_script(true);
@@ -368,17 +562,36 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
                     .parse()
                     .unwrap_or_else(|_| "https://example.com".parse().unwrap());
                 eprintln!("[sync] calling add_child for {}", label);
+                let mut builder = WebviewBuilder::new(&label, WebviewUrl::External(parsed_url))
+                    .initialization_script(&shield_script)
+                    .background_throttling(
+                        tauri::utils::config::BackgroundThrottlingPolicy::Throttle,
+                    )
+                    .on_navigation(track_tab_navigation(app.clone(), aid.clone()))
+                    // Permissions are answered here, never by a native prompt.
+                    .on_permission_request({
+                        let handle = app.clone();
+                        let tab = aid.clone();
+                        move |webview, kind| {
+                            crate::permissions::handle_request(&handle, &tab, &webview, kind)
+                        }
+                    })
+                    .on_download(|webview, event| {
+                        handle_download_event(webview.app_handle(), event)
+                    });
+                if let Some(directory) = profile_dir.as_ref() {
+                    builder = builder.data_directory(directory.clone());
+                }
                 match window.add_child(
-                    WebviewBuilder::new(&label, WebviewUrl::External(parsed_url))
-                        .initialization_script(&shield_script)
-                        .background_throttling(
-                            tauri::utils::config::BackgroundThrottlingPolicy::Throttle,
-                        )
-                        .on_navigation(track_tab_navigation(app.clone(), aid.clone())),
+                    builder,
                     LogicalPosition::new(primary_rect.x, primary_rect.y),
                     LogicalSize::new(primary_rect.width, primary_rect.height),
                 ) {
-                    Ok(_) => eprintln!("[sync] add_child OK for {}", label),
+                    Ok(webview) => {
+                        eprintln!("[sync] add_child OK for {}", label);
+                        // Filter requests natively, before any page script runs.
+                        crate::request_guard::install(app, &webview, aid);
+                    }
                     Err(e) => eprintln!("Failed to add primary child webview {}: {}", label, e),
                 }
             }
@@ -411,20 +624,38 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
                         .url
                         .parse()
                         .unwrap_or_else(|_| "https://example.com".parse().unwrap());
-                    if let Err(e) = window.add_child(
-                        WebviewBuilder::new(
-                            format!("tab-{}", sid),
-                            WebviewUrl::External(parsed_url),
-                        )
-                        .initialization_script(&shield_script)
-                        .background_throttling(
-                            tauri::utils::config::BackgroundThrottlingPolicy::Throttle,
-                        )
-                        .on_navigation(track_tab_navigation(app.clone(), sid.clone())),
+                    let mut builder = WebviewBuilder::new(
+                        format!("tab-{}", sid),
+                        WebviewUrl::External(parsed_url),
+                    )
+                    .initialization_script(&shield_script)
+                    .background_throttling(
+                        tauri::utils::config::BackgroundThrottlingPolicy::Throttle,
+                    )
+                    .on_navigation(track_tab_navigation(app.clone(), sid.clone()))
+                    .on_permission_request({
+                        let handle = app.clone();
+                        let tab = sid.clone();
+                        move |webview, kind| {
+                            crate::permissions::handle_request(&handle, &tab, &webview, kind)
+                        }
+                    })
+                    .on_download(|webview, event| {
+                        handle_download_event(webview.app_handle(), event)
+                    });
+                    // The split pane is isolated exactly like the primary one.
+                    if let Some(directory) = profile_dir.as_ref() {
+                        builder = builder.data_directory(directory.clone());
+                    }
+                    match window.add_child(
+                        builder,
                         LogicalPosition::new(rr.x, rr.y),
                         LogicalSize::new(rr.width, rr.height),
                     ) {
-                        eprintln!("Failed to add split child webview tab-{}: {}", sid, e);
+                        Ok(webview) => crate::request_guard::install(app, &webview, sid),
+                        Err(e) => {
+                            eprintln!("Failed to add split child webview tab-{}: {}", sid, e)
+                        }
                     }
                 }
             }
@@ -444,8 +675,6 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
             }
         }
     }
-
-    prune_inactive_webviews_inner(app, snap);
 }
 
 #[cfg(not(desktop))]
@@ -515,6 +744,8 @@ pub async fn switch_space(
         .or_else(|| inner.tabs.iter().position(|t| t.space_id == space_id))
     {
         inner.tabs[pos].is_active = true;
+        inner.tabs[pos].is_sleeping = false;
+        inner.tabs[pos].last_active_at = crate::store::chrono_utc_ms();
         inner.active_tab_id = Some(inner.tabs[pos].id.clone());
     }
     drop(inner);
@@ -554,6 +785,8 @@ pub async fn create_tab(
         pinned: pinned.unwrap_or(false),
         is_active: true,
         is_loading: false,
+        last_active_at: crate::store::chrono_utc_ms(),
+        is_sleeping: false,
     };
     inner.tabs.push(new_tab);
     inner.active_tab_id = Some(tid.clone());
@@ -576,6 +809,10 @@ pub async fn activate_tab(
     }
     if let Some(t) = inner.tabs.iter_mut().find(|t| t.id == tab_id) {
         t.is_active = true;
+        // Waking a hibernated tab is simply activation: sync rebuilds its child
+        // webview from the saved URL inside the profile's data directory.
+        t.is_sleeping = false;
+        t.last_active_at = crate::store::chrono_utc_ms();
         inner.active_tab_id = Some(tab_id.clone());
     }
     drop(inner);
@@ -622,6 +859,8 @@ pub async fn close_tab(
         }
     }
     drop(inner);
+    // Its prompts can never be answered now that the page is gone.
+    crate::permissions::forget_tab(&app, &tab_id);
     persist_workspace(&store, &state).ok();
     sync_and_snapshot!(&app, &state)
 }
@@ -680,6 +919,10 @@ pub async fn set_split_tabs(
     if let Some(ref sid) = secondary_tab_id {
         if !inner.tabs.iter().any(|t| t.id == *sid) {
             return Err("Tab not found".to_string());
+        }
+        if let Some(tab) = inner.tabs.iter_mut().find(|t| t.id == *sid) {
+            tab.is_sleeping = false;
+            tab.last_active_at = crate::store::chrono_utc_ms();
         }
     }
     inner.split_tab_id = secondary_tab_id;
@@ -776,19 +1019,395 @@ pub async fn set_tab_pinned(
     sync_and_snapshot!(&app, &state)
 }
 
+// ── Tab sleeping ────────────────────────────────────────────────
+
+/// Hibernates one tab on demand. The child webview is destroyed to release RAM
+/// while the tab stays in the sidebar at its saved title, favicon and URL.
+#[tauri::command]
+pub async fn sleep_tab(
+    app: AppHandle,
+    state: tauri::State<'_, BrowserState>,
+    label: String,
+) -> Result<serde_json::Value, String> {
+    let tab_id = label
+        .trim()
+        .strip_prefix("tab-")
+        .unwrap_or(label.trim())
+        .to_string();
+    {
+        let mut inner = state.0.lock().map_err(|e| e.to_string())?;
+        let index = inner
+            .tabs
+            .iter()
+            .position(|t| t.id == tab_id)
+            .ok_or_else(|| "Tab not found".to_string())?;
+        if is_start_url(&inner.tabs[index].url) {
+            return Err("This tab has no page to hibernate".to_string());
+        }
+        inner.tabs[index].is_sleeping = true;
+
+        let was_split = inner.split_tab_id.as_deref() == Some(tab_id.as_str());
+        let was_active = inner.active_tab_id.as_deref() == Some(tab_id.as_str());
+        if was_split {
+            inner.split_tab_id = None;
+        }
+        if was_active {
+            // Sleeping the pane the user is looking at would leave the viewport
+            // empty, so hand it to the nearest awake tab before releasing this one.
+            let space_id = inner.tabs[index].space_id.clone();
+            let fallback = inner
+                .tabs
+                .iter()
+                .find(|t| t.id != tab_id && !t.is_sleeping && t.space_id == space_id)
+                .or_else(|| inner.tabs.iter().find(|t| t.id != tab_id && !t.is_sleeping))
+                .map(|t| t.id.clone());
+            let Some(fallback) = fallback else {
+                inner.tabs[index].is_sleeping = false;
+                return Err("Open another tab before hibernating this one".to_string());
+            };
+            for tab in &mut inner.tabs {
+                tab.is_active = tab.id == fallback;
+            }
+            inner.active_tab_id = Some(fallback);
+        }
+    }
+    #[cfg(desktop)]
+    close_tab_webview(&app, &tab_id);
+    #[cfg(not(desktop))]
+    let _ = (&app, &tab_id);
+    sync_and_snapshot!(&app, &state)
+}
+
+/// Called by the renderer's idle sweeper. The renderer decides *when* to sweep
+/// (never while the window is unfocused); the ten-minute threshold lives here.
+#[tauri::command]
+pub async fn sweep_idle_tabs(
+    app: AppHandle,
+    state: tauri::State<'_, BrowserState>,
+) -> Result<serde_json::Value, String> {
+    let slept = {
+        let mut inner = state.0.lock().map_err(|e| e.to_string())?;
+        mark_idle_tabs_asleep(&mut inner, crate::store::chrono_utc_ms())
+    };
+    #[cfg(desktop)]
+    for tab_id in &slept {
+        close_tab_webview(&app, tab_id);
+    }
+    #[cfg(not(desktop))]
+    let _ = (&app, &slept);
+    sync_and_snapshot!(&app, &state)
+}
+
+// ── Find in page ────────────────────────────────────────────────
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FindResult {
+    /// Total matches; `-1` when the page could not report back in time.
+    pub count: i64,
+    /// Zero-based index of the highlighted match; `-1` when nothing matched.
+    pub index: i64,
+}
+
+impl FindResult {
+    fn unknown() -> Self {
+        Self {
+            count: -1,
+            index: -1,
+        }
+    }
+}
+
+/// Runs inside the child webview. Marks live in the page for the lifetime of
+/// the find bar so `Esc` can remove every one of them and drop the selection.
+#[cfg(desktop)]
+const FIND_SCRIPT_TEMPLATE: &str = r##"(function () {
+  try {
+    var ATTR = "data-parikaram-find";
+    var query = __PARIKARAM_QUERY__;
+    var forward = __PARIKARAM_FORWARD__;
+    var previous = window.__parikaramFind;
+    var stale = document.querySelectorAll("mark[" + ATTR + "]");
+    for (var s = 0; s < stale.length; s++) {
+      var staleParent = stale[s].parentNode;
+      if (staleParent) {
+        staleParent.replaceChild(document.createTextNode(stale[s].textContent || ""), stale[s]);
+        staleParent.normalize();
+      }
+    }
+    if (!query) {
+      window.__parikaramFind = null;
+      var selection = window.getSelection && window.getSelection();
+      if (selection) selection.removeAllRanges();
+      return [0, -1];
+    }
+    var root = document.body || document.documentElement;
+    if (!root) return [-1, -1];
+    var walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+      acceptNode: function (node) {
+        if (!node.nodeValue || !node.nodeValue.trim()) return NodeFilter.FILTER_REJECT;
+        var element = node.parentNode;
+        if (!element) return NodeFilter.FILTER_REJECT;
+        if (element.namespaceURI && element.namespaceURI !== "http://www.w3.org/1999/xhtml") return NodeFilter.FILTER_REJECT;
+        var tag = element.nodeName;
+        if (tag === "SCRIPT" || tag === "STYLE" || tag === "NOSCRIPT" || tag === "TEXTAREA" || tag === "IFRAME" || tag === "MARK") return NodeFilter.FILTER_REJECT;
+        if (element.isContentEditable) return NodeFilter.FILTER_REJECT;
+        return NodeFilter.FILTER_ACCEPT;
+      }
+    });
+    var texts = [];
+    var node;
+    while ((node = walker.nextNode())) texts.push(node);
+    var needle = query.toLowerCase();
+    var total = 0;
+    var LIMIT = 800;
+    for (var t = 0; t < texts.length && total < LIMIT; t++) {
+      var text = texts[t].nodeValue || "";
+      var haystack = text.toLowerCase();
+      var cursor = 0;
+      var at;
+      var pieces = [];
+      while (total < LIMIT && (at = haystack.indexOf(needle, cursor)) !== -1) {
+        if (at > cursor) pieces.push(document.createTextNode(text.slice(cursor, at)));
+        var mark = document.createElement("mark");
+        mark.setAttribute(ATTR, "1");
+        mark.textContent = text.slice(at, at + needle.length);
+        mark.style.borderRadius = "2px";
+        mark.style.padding = "0";
+        pieces.push(mark);
+        cursor = at + needle.length;
+        total += 1;
+      }
+      if (!pieces.length) continue;
+      if (cursor < text.length) pieces.push(document.createTextNode(text.slice(cursor)));
+      var fragment = document.createDocumentFragment();
+      for (var p = 0; p < pieces.length; p++) fragment.appendChild(pieces[p]);
+      if (texts[t].parentNode) texts[t].parentNode.replaceChild(fragment, texts[t]);
+    }
+    var marks = document.querySelectorAll("mark[" + ATTR + "]");
+    var count = marks.length;
+    if (!count) {
+      window.__parikaramFind = { query: query, index: -1 };
+      return [0, -1];
+    }
+    var current = 0;
+    if (previous && previous.query === query && typeof previous.index === "number" && previous.index >= 0) {
+      current = ((previous.index + (forward ? 1 : -1)) % count + count) % count;
+    } else if (!forward) {
+      current = count - 1;
+    }
+    for (var m = 0; m < count; m++) {
+      marks[m].style.background = m === current ? "rgba(245, 196, 81, 0.95)" : "rgba(245, 196, 81, 0.38)";
+      marks[m].style.color = m === current ? "#141414" : "inherit";
+    }
+    if (marks[current].scrollIntoView) {
+      marks[current].scrollIntoView({ block: "center", inline: "nearest" });
+    }
+    window.__parikaramFind = { query: query, index: current };
+    return [count, current];
+  } catch (error) {
+    return [-1, -1];
+  }
+})()"##;
+
+#[cfg(desktop)]
+const CLEAR_FIND_SCRIPT: &str = r##"(function () {
+  try {
+    var ATTR = "data-parikaram-find";
+    var marks = document.querySelectorAll("mark[" + ATTR + "]");
+    for (var i = 0; i < marks.length; i++) {
+      var parent = marks[i].parentNode;
+      if (parent) {
+        parent.replaceChild(document.createTextNode(marks[i].textContent || ""), marks[i]);
+        parent.normalize();
+      }
+    }
+    window.__parikaramFind = null;
+    var selection = window.getSelection && window.getSelection();
+    if (selection) selection.removeAllRanges();
+    return true;
+  } catch (error) {
+    return false;
+  }
+})()"##;
+
+#[cfg(desktop)]
+fn build_find_script(query: &str, forward: bool) -> String {
+    let query = serde_json::to_string(query).unwrap_or_else(|_| "\"\"".to_string());
+    // Forward is substituted first so a query that happens to contain the
+    // other placeholder is inserted verbatim and never re-scanned.
+    FIND_SCRIPT_TEMPLATE
+        .replace(
+            "__PARIKARAM_FORWARD__",
+            if forward { "true" } else { "false" },
+        )
+        .replace("__PARIKARAM_QUERY__", &query)
+}
+
+/// WebView2 answers with JSON, WKWebView may hand back an already-encoded
+/// string, so both shapes are decoded before reporting a match count.
+#[cfg(desktop)]
+fn parse_find_result(raw: &str) -> FindResult {
+    fn as_pair(value: &serde_json::Value) -> Option<(i64, i64)> {
+        let items = value.as_array()?;
+        Some((items.first()?.as_i64()?, items.get(1)?.as_i64()?))
+    }
+
+    let unknown = FindResult::unknown();
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw.trim()) else {
+        return unknown;
+    };
+    let pair = as_pair(&parsed).or_else(|| {
+        parsed
+            .as_str()
+            .and_then(|inner| serde_json::from_str::<serde_json::Value>(inner).ok())
+            .and_then(|value| as_pair(&value))
+    });
+    match pair {
+        Some((count, index)) => FindResult { count, index },
+        None => unknown,
+    }
+}
+
+#[cfg(desktop)]
+async fn eval_find(
+    app: &AppHandle,
+    label: &str,
+    query: &str,
+    forward: bool,
+) -> Result<FindResult, String> {
+    let webview = app
+        .get_webview(label)
+        .ok_or_else(|| format!("Webview {label} is not available"))?;
+    let (sender, receiver) = tokio::sync::oneshot::channel::<String>();
+    // The eval callback is a plain `Fn`, so the one-shot sender is taken out of
+    // a shared slot on the first (and only) invocation.
+    let sender = std::sync::Arc::new(Mutex::new(Some(sender)));
+    webview
+        .eval_with_callback(build_find_script(query, forward), move |result| {
+            if let Ok(mut slot) = sender.lock() {
+                if let Some(sender) = slot.take() {
+                    let _ = sender.send(result);
+                }
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    match tokio::time::timeout(std::time::Duration::from_millis(400), receiver).await {
+        Ok(Ok(raw)) => Ok(parse_find_result(&raw)),
+        _ => Ok(FindResult::unknown()),
+    }
+}
+
+#[cfg(not(desktop))]
+async fn eval_find(
+    _app: &AppHandle,
+    _label: &str,
+    _query: &str,
+    _forward: bool,
+) -> Result<FindResult, String> {
+    Ok(FindResult::unknown())
+}
+
+#[tauri::command]
+pub async fn find_in_page(
+    app: AppHandle,
+    label: String,
+    query: String,
+    forward: bool,
+) -> Result<FindResult, String> {
+    eval_find(&app, &label, &query, forward).await
+}
+
+#[tauri::command]
+pub async fn clear_find_in_page(app: AppHandle, label: String) -> Result<(), String> {
+    #[cfg(desktop)]
+    {
+        if let Some(webview) = app.get_webview(&label) {
+            webview.eval(CLEAR_FIND_SCRIPT).map_err(|e| e.to_string())?;
+        }
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (&app, &label);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[cfg(desktop)]
     #[test]
-    fn test_inactive_webview_discard_threshold() {
-        assert!(!should_discard_inactive_webview(
-            std::time::Duration::from_secs(599)
-        ));
-        assert!(should_discard_inactive_webview(
-            std::time::Duration::from_secs(600)
-        ));
+    fn test_idle_sleep_threshold() {
+        assert!(!should_sleep_tab(TAB_IDLE_SLEEP_MS - 1));
+        assert!(should_sleep_tab(TAB_IDLE_SLEEP_MS));
+    }
+
+    #[test]
+    fn test_idle_sweep_sleeps_only_unmounted_tabs() {
+        let now = 1_000_000;
+        let mut inner = BrowserInner::default();
+        // The active tab has a real page so it would qualify if it were unmounted.
+        inner.tabs[0].url = "https://example.com".to_string();
+        inner.tabs[0].last_active_at = now;
+        inner.tabs.push(TabInfo {
+            id: "tab-idle".to_string(),
+            space_id: inner.active_space_id.clone(),
+            title: "Idle".to_string(),
+            url: "https://idle.example".to_string(),
+            pinned: false,
+            is_active: false,
+            is_loading: false,
+            last_active_at: now - TAB_IDLE_SLEEP_MS - 1,
+            is_sleeping: false,
+        });
+        inner.tabs.push(TabInfo {
+            id: "tab-canvas".to_string(),
+            space_id: inner.active_space_id.clone(),
+            title: "Canvas".to_string(),
+            url: START_URL.to_string(),
+            pinned: false,
+            is_active: false,
+            is_loading: false,
+            last_active_at: 0,
+            is_sleeping: false,
+        });
+
+        let slept = mark_idle_tabs_asleep(&mut inner, now);
+
+        assert_eq!(slept, vec!["tab-idle".to_string()]);
+        assert!(
+            inner
+                .tabs
+                .iter()
+                .find(|t| t.id == "tab-idle")
+                .unwrap()
+                .is_sleeping
+        );
+        // Mounted panes and the React-only start canvas are never hibernated.
+        assert!(!inner.tabs[0].is_sleeping);
+        assert_eq!(inner.tabs[0].last_active_at, now);
+        assert!(!inner.tabs[2].is_sleeping);
+    }
+
+    #[test]
+    fn test_profile_storage_dirs_are_sanitized_and_isolated() {
+        let root = std::path::Path::new("parikaram-profiles");
+        assert_eq!(profile_dir_in(root, "default"), root.join("default"));
+        assert_ne!(
+            profile_dir_in(root, "default"),
+            profile_dir_in(root, "work")
+        );
+
+        // A traversal attempt stays a single component inside the root.
+        let escaped = profile_dir_in(root, "../../Windows/System32");
+        assert_eq!(escaped.parent(), Some(root));
+        let name = escaped.file_name().unwrap().to_string_lossy().to_string();
+        assert!(!name.contains('.') && !name.contains('/') && !name.contains('\\'));
+
+        assert_eq!(sanitize_profile_id("a/b\\c:d"), "a_b_c_d");
+        assert_eq!(profile_dir_in(root, "   "), root.join("profile"));
+        assert_eq!(PROFILES_DIR, "profiles");
     }
 
     #[test]

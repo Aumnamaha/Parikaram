@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { Minimize2, X } from "lucide-react";
 import type { BrowserSnapshot, AppInfo } from "./types/browser";
-import type { ProfileRecord, BookmarkEntry, DrawerTab, ShieldStatus } from "./types/store";
+import type { ProfileRecord, BookmarkEntry, DrawerTab, ShieldStatus, DownloadRecord } from "./types/store";
+import type { PermissionRequest } from "./types/permissions";
 import type { DragRegionStyle } from "./types/style";
 import { Sidebar } from "./components/Sidebar";
 import { TopBar } from "./components/TopBar";
@@ -36,6 +38,8 @@ function makeDefaultSnapshot(): BrowserSnapshot {
         pinned: false,
         is_active: true,
         is_loading: false,
+        lastActiveAt: Date.now(),
+        isSleeping: false,
       },
     ],
     active_tab_id: WELCOME_TAB_ID,
@@ -43,6 +47,15 @@ function makeDefaultSnapshot(): BrowserSnapshot {
     viewport: { x: 0, y: 0, width: 1360, height: 860 },
     overlay_hidden: false,
   };
+}
+
+/** The prompt a page is waiting on, limited to one profile and one tab. */
+function pendingPermissionFor(
+  pending: PermissionRequest[],
+  profileId: string,
+  tabId: string | null | undefined,
+): PermissionRequest | null {
+  return pending.find((request) => request.profileId === profileId && request.tabId === tabId) ?? null;
 }
 
 function App() {
@@ -68,12 +81,29 @@ function App() {
   // Shield state (Phase 4)
   const [shieldStatus, setShieldStatus] = useState<ShieldStatus | null>(null);
 
+  // Site permissions (Phase 3): the page waiting for an Allow/Block decision.
+  const [permissionRequest, setPermissionRequest] = useState<PermissionRequest | null>(null);
+  const [permissionBusy, setPermissionBusy] = useState(false);
+
+  // Phase 1: find bar + download manager
+  const [findOpen, setFindOpen] = useState(false);
+  const [downloadsOpen, setDownloadsOpen] = useState(false);
+  const [downloads, setDownloads] = useState<DownloadRecord[]>([]);
+
   // Latest snapshot for keyboard handlers, so the listener is registered once
   // instead of being torn down and re-added on every tab change.
   const snapRef = useRef(snap);
   useEffect(() => {
     snapRef.current = snap;
   }, [snap]);
+
+  // Find highlights belong to a single page, so leaving the tab drops them.
+  const previousTabRef = useRef(snap.active_tab_id);
+  useEffect(() => {
+    if (previousTabRef.current === snap.active_tab_id) return;
+    previousTabRef.current = snap.active_tab_id;
+    setFindOpen(false);
+  }, [snap.active_tab_id]);
 
   useEffect(() => {
     applyTheme(theme);
@@ -130,6 +160,72 @@ function App() {
     }
   }, []);
 
+  const fetchDownloads = useCallback(async (): Promise<DownloadRecord[] | null> => {
+    if (!HAS_TAURI) return null;
+    try {
+      return (await invoke("list_downloads")) as DownloadRecord[];
+    } catch (e) {
+      console.error("Failed to load downloads:", e);
+      return null;
+    }
+  }, []);
+
+  const refreshDownloads = useCallback(async () => {
+    const data = await fetchDownloads();
+    if (data) setDownloads(data);
+  }, [fetchDownloads]);
+
+  // Rust owns the download rows; these events only signal that the list moved.
+  useEffect(() => {
+    if (!HAS_TAURI) return;
+    let disposed = false;
+    const unlisteners: Array<() => void> = [];
+    void fetchDownloads().then((data) => {
+      if (!disposed && data) setDownloads(data);
+    });
+    void Promise.all([
+      listen("download:started", () => void refreshDownloads()),
+      listen("download:finished", () => void refreshDownloads()),
+    ])
+      .then((handles) => {
+        if (disposed) handles.forEach((off) => off());
+        else unlisteners.push(...handles);
+      })
+      .catch((e) => console.error("Failed to watch downloads:", e));
+    return () => {
+      disposed = true;
+      unlisteners.forEach((off) => off());
+    };
+  }, [fetchDownloads, refreshDownloads]);
+
+  // Idle sweeper (Phase 2). The Rust side owns the ten-minute threshold; the
+  // renderer only decides *when* to sweep, so hibernation pauses while the
+  // window is unfocused or minimised.
+  useEffect(() => {
+    if (!HAS_TAURI) return;
+    const sweep = () => {
+      if (!windowActive) return;
+      invoke("sweep_idle_tabs")
+        .then((data) => {
+          if (!data) return;
+          const next = data as BrowserSnapshot;
+          // Drop a sweep that raced a newer navigation or tab command.
+          const current = snapRef.current;
+          if (
+            next.active_tab_id !== current.active_tab_id ||
+            next.split_tab_id !== current.split_tab_id ||
+            next.tabs.length !== current.tabs.length
+          ) {
+            return;
+          }
+          setSnap(next);
+        })
+        .catch((e) => console.error("Failed to sweep idle tabs:", e));
+    };
+    const timer = window.setInterval(sweep, 60_000);
+    return () => window.clearInterval(timer);
+  }, [windowActive]);
+
   const fetchShieldStatus = useCallback(() => {
     if (!HAS_TAURI) return;
     const current = snapRef.current;
@@ -141,6 +237,78 @@ function App() {
       .then((data) => setShieldStatus(data as ShieldStatus))
       .catch((e) => console.error("Failed to fetch shield status:", e));
   }, []);
+
+  // Native request filtering blocks requests in Rust, so the popover counter
+  // only needs a throttled refresh while a page loads its trackers.
+  useEffect(() => {
+    if (!HAS_TAURI) return;
+    let timer: number | null = null;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    const refresh = () => {
+      if (timer) return;
+      timer = window.setTimeout(() => {
+        timer = null;
+        fetchShieldStatus();
+      }, 350);
+    };
+    listen("shield:blocked", refresh)
+      .then((off) => {
+        if (disposed) off();
+        else unlisten = off;
+      })
+      .catch((e) => console.error("Failed to watch shield blocks:", e));
+    return () => {
+      disposed = true;
+      if (timer) window.clearTimeout(timer);
+      unlisten?.();
+    };
+  }, [fetchShieldStatus]);
+
+  // The Rust permission hook emits every site that has no saved decision; the
+  // banner only shows the request of the tab in view.
+  useEffect(() => {
+    if (!HAS_TAURI) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    listen<PermissionRequest>("permission:requested", (event) => {
+      const request = event.payload;
+      // A background tab never takes the prompt from the page in view.
+      if (request.tabId !== snapRef.current.active_tab_id) return;
+      setPermissionRequest(request);
+    })
+      .then((off) => {
+        if (disposed) off();
+        else unlisten = off;
+      })
+      .catch((e) => console.error("Failed to watch permission requests:", e));
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
+  // A prompt raised while another tab was active is still pending in Rust, so
+  // it is restored when the user returns to the tab that asked.
+  useEffect(() => {
+    if (!HAS_TAURI) return;
+    let cancelled = false;
+    void invoke("list_pending_permissions")
+      .then((data) => {
+        if (cancelled) return;
+        setPermissionRequest(
+          pendingPermissionFor(
+            data as PermissionRequest[],
+            activeProfileId,
+            snapRef.current.active_tab_id,
+          ),
+        );
+      })
+      .catch((e) => console.error("Failed to load permission requests:", e));
+    return () => {
+      cancelled = true;
+    };
+  }, [snap.active_tab_id, activeProfileId]);
 
   const toggleSplitView = useCallback(async () => {
     const current = snapRef.current;
@@ -158,6 +326,35 @@ function App() {
   const openTab = useCallback(() => {
     invoke("create_tab", { url: null, pinned: false }).then(refreshTabs).catch(console.error);
   }, [refreshTabs]);
+
+  const respondPermission = useCallback(
+    async (decision: "allow" | "deny", persist: boolean) => {
+      const request = permissionRequest;
+      if (!request || permissionBusy) return;
+      setPermissionBusy(true);
+      try {
+        await invoke("respond_to_permission", {
+          requestId: request.requestId,
+          decision,
+          persist,
+        });
+        // A call can ask for the camera and the microphone at once, so show
+        // the next prompt the same page queued instead of dropping it.
+        const pending = (await invoke("list_pending_permissions")) as PermissionRequest[];
+        setPermissionRequest(
+          pendingPermissionFor(pending, activeProfileId, snapRef.current.active_tab_id),
+        );
+      } catch (e) {
+        console.error("Failed to answer the permission request:", e);
+        // The prompt can only fail once it was answered elsewhere or its tab
+        // closed, so the pill is dropped instead of staying dead on screen.
+        setPermissionRequest(null);
+      } finally {
+        setPermissionBusy(false);
+      }
+    },
+    [permissionRequest, permissionBusy, activeProfileId],
+  );
 
   // Initialize once. Kept separate from the shield refresh so a tab change
   // never re-fetches profiles, bookmarks and app info.
@@ -195,7 +392,7 @@ function App() {
 
   // Single source of truth for whether native child webviews must be hidden.
   // The spatial start canvas is React-only, so it needs the webviews out of the way.
-  const overlayHidden = workMode || commandPaletteOpen || shieldPopoverOpen || startSurface;
+  const overlayHidden = workMode || commandPaletteOpen || shieldPopoverOpen || downloadsOpen || startSurface;
   useEffect(() => {
     if (!HAS_TAURI) return;
     invoke("set_overlay_hidden", { hidden: overlayHidden }).catch(console.error);
@@ -218,6 +415,14 @@ function App() {
         }
         if (shieldPopoverOpen) {
           setShieldPopoverOpen(false);
+          return;
+        }
+        if (downloadsOpen) {
+          setDownloadsOpen(false);
+          return;
+        }
+        if (findOpen) {
+          setFindOpen(false);
           return;
         }
         if (drawerOpen) {
@@ -295,6 +500,17 @@ function App() {
           e.preventDefault();
           setAiSidebarOpen((p) => !p);
           return;
+        case "f": {
+          e.preventDefault();
+          const current = snapRef.current.tabs.find((t) => t.id === snapRef.current.active_tab_id);
+          if (!current || isStartUrl(current.url)) return;
+          if (findOpen) {
+            document.querySelector<HTMLInputElement>("[data-find-input='true']")?.select();
+          } else {
+            setFindOpen(true);
+          }
+          return;
+        }
         default:
           return;
       }
@@ -305,8 +521,10 @@ function App() {
   }, [
     commandPaletteOpen,
     shieldPopoverOpen,
+    downloadsOpen,
     drawerOpen,
     zenMode,
+    findOpen,
     openTab,
     refreshTabs,
     toggleSplitView,
@@ -359,6 +577,10 @@ function App() {
             onShieldPopoverToggle={setShieldPopoverOpen}
             workMode={workMode}
             onToggleWorkMode={() => setWorkMode((p) => !p)}
+            downloads={downloads}
+            downloadsOpen={downloadsOpen}
+            onDownloadsPopoverToggle={setDownloadsOpen}
+            onDownloadsRefresh={refreshDownloads}
           />
         )}
 
@@ -391,6 +613,15 @@ function App() {
                     onRefresh={refreshTabs}
                     blockedCount={shieldStatus?.total_blocked ?? 0}
                     isActive={windowActive}
+                    findOpen={findOpen}
+                    onFindClose={() => setFindOpen(false)}
+                    permissionRequest={
+                      !startSurface && permissionRequest?.profileId === activeProfileId
+                        ? permissionRequest
+                        : null
+                    }
+                    permissionBusy={permissionBusy}
+                    onPermissionRespond={respondPermission}
                   />
 
                   {drawerOpen && (

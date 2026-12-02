@@ -77,6 +77,10 @@ pub const DEFAULT_FILTER_RULES: &[&str] = &[
     "||yimg.com/*/ad",
 ];
 
+/// Emitted once per request the native filter answers itself, so the Shields
+/// popover can refresh its counter without polling.
+pub const SHIELD_BLOCKED_EVENT: &str = "shield:blocked";
+
 /// Tracks a single blocked request event.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BlockedEvent {
@@ -250,6 +254,13 @@ impl AdblockInner {
         }
 
         false
+    }
+
+    /// Entry point for the native webview adapter. Documents are excluded by
+    /// the adapter itself, so this only ever sees subresource traffic: scripts,
+    /// pixels, beacons and XHR/fetch calls.
+    pub fn blocks_request(&mut self, url: &str, source_url: &str, tab_id: &str) -> bool {
+        self.check_url(url, source_url, "subresource", Some(tab_id))
     }
 
     fn record_block(&mut self, url: &str, tab_id: Option<&str>) {
@@ -598,5 +609,26 @@ mod tests {
         assert!(script.ends_with("})();"));
         assert!(script.contains("}catch(e){}})();"));
         assert!(AdblockInner::build_shield_init_script(false).is_empty());
+    }
+
+    #[test]
+    fn test_request_gate_uses_the_same_rules_as_the_popover() {
+        let mut state = AdblockInner::new();
+        let tracker = "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js";
+        assert!(state.blocks_request(tracker, "https://example.com", "tab-1"));
+        assert!(!state.blocks_request(
+            "https://example.com/style.css",
+            "https://example.com",
+            "tab-1"
+        ));
+
+        // Pausing shields for a site must silence the native filter too.
+        state.toggle_domain("example.com");
+        assert!(!state.blocks_request(tracker, "https://example.com", "tab-1"));
+
+        // The blocked counter is what the Shields popover reads.
+        let status = state.get_shield_status(Some("https://example.com"), Some("tab-1"));
+        assert_eq!(status.total_blocked, 1);
+        assert_eq!(status.active_tab_blocked, 1);
     }
 }

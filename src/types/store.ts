@@ -62,3 +62,16 @@ export interface ShieldStatus {
   custom_rules_count: number;
   recent_blocked: BlockedEvent[];
 }
+
+/** Download manager (src-tauri/src/store.rs DownloadRecord) */
+export type DownloadStatus = "in_progress" | "completed" | "failed";
+
+export interface DownloadRecord {
+  id: string;
+  profileId: string;
+  fileName: string;
+  url: string;
+  destinationPath: string;
+  status: DownloadStatus;
+  createdAt: number;
+}

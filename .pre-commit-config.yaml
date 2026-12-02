@@ -71,7 +71,7 @@ repos:
       # Rust tests (run on git push when Rust inputs change)
       - id: rust-test
         name: cargo test (src-tauri)
-        entry: cargo test --manifest-path src-tauri/Cargo.toml -- --test-threads=1
+        entry: cargo test --jobs 1 --manifest-path src-tauri/Cargo.toml -- --test-threads=1
         language: system
         pass_filenames: false
         files: ^src-tauri/(src/|tests/|Cargo\.toml$|Cargo\.lock$|build\.rs$)

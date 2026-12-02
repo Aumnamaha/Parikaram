@@ -13,6 +13,10 @@ export interface TabInfo {
   pinned: boolean;
   is_active: boolean;
   is_loading: boolean;
+  /** Epoch ms of the last time this tab held a pane. */
+  lastActiveAt: number;
+  /** True while the child webview is discarded to reclaim RAM. */
+  isSleeping: boolean;
 }
 
 export interface ViewportBounds {
@@ -30,6 +34,12 @@ export interface BrowserSnapshot {
   split_tab_id: string | null;
   viewport: ViewportBounds;
   overlay_hidden: boolean;
+}
+
+/** Reply from `find_in_page`: -1 means the page did not answer in time. */
+export interface FindResult {
+  count: number;
+  index: number;
 }
 
 export interface AppInfo {

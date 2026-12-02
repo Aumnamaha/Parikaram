@@ -14,9 +14,11 @@ import {
   Grid3X3,
   Layers,
   Puzzle,
+  Download,
 } from "lucide-react";
 import type { BrowserSnapshot } from "../types/browser";
-import type { ShieldStatus, BlockedEvent } from "../types/store";
+import type { ShieldStatus, BlockedEvent, DownloadRecord } from "../types/store";
+import { DownloadsPopover } from "./DownloadsPopover";
 import type { DragRegionStyle } from "../types/style";
 import { getHost } from "../lib/url";
 import { isStartUrl } from "../lib/start-page";
@@ -36,6 +38,10 @@ interface TopBarProps {
   workMode?: boolean;
   onToggleWorkMode?: () => void;
   aiOpen?: boolean;
+  downloads?: DownloadRecord[];
+  downloadsOpen?: boolean;
+  onDownloadsPopoverToggle?: (open: boolean) => void;
+  onDownloadsRefresh?: () => void;
 }
 
 const drag: DragRegionStyle = { WebkitAppRegion: "drag" };
@@ -60,11 +66,17 @@ export function TopBar({
   onShieldPopoverToggle,
   workMode,
   onToggleWorkMode,
+  downloads = [],
+  downloadsOpen = false,
+  onDownloadsPopoverToggle,
+  onDownloadsRefresh,
 }: TopBarProps) {
   const [omniboxDraft, setOmniboxDraft] = useState<string | null>(null);
   const [extensionsOpen, setExtensionsOpen] = useState(false);
   const omniboxRef = useRef<HTMLInputElement>(null);
   const extensionsRef = useRef<HTMLDivElement>(null);
+  const downloadsRef = useRef<HTMLDivElement>(null);
+  const activeDownloads = downloads.filter((download) => download.status === "in_progress").length;
 
   const activeTab = snap?.tabs.find((t) => t.id === snap?.active_tab_id) ?? null;
   const activeUrl = activeTab?.url ?? "";
@@ -148,6 +160,18 @@ export function TopBar({
     document.addEventListener("mousedown", handler);
     return () => document.removeEventListener("mousedown", handler);
   }, [extensionsOpen]);
+
+  // The downloads popover mirrors the shield popover: one anchor, outside click closes.
+  useEffect(() => {
+    if (!downloadsOpen) return;
+    const handler = (e: MouseEvent) => {
+      if (downloadsRef.current && !downloadsRef.current.contains(e.target as Node)) {
+        onDownloadsPopoverToggle?.(false);
+      }
+    };
+    document.addEventListener("mousedown", handler);
+    return () => document.removeEventListener("mousedown", handler);
+  }, [downloadsOpen, onDownloadsPopoverToggle]);
 
   const hasActiveTab = !!snap && !!snap.active_tab_id;
   const isReady = hasActiveTab && activeTab !== null;
@@ -353,6 +377,27 @@ export function TopBar({
         >
           <SplitSquareHorizontal size={14} />
         </button>
+
+        <div className="relative" ref={downloadsRef}>
+          <button
+            onClick={() => onDownloadsPopoverToggle?.(!downloadsOpen)}
+            aria-expanded={downloadsOpen}
+            aria-haspopup="dialog"
+            aria-label={activeDownloads > 0 ? `Downloads, ${activeDownloads} active` : "Downloads"}
+            title={activeDownloads > 0 ? `Downloads · ${activeDownloads} active` : "Downloads"}
+            className={`icon-btn ${activeDownloads > 0 ? "text-[var(--accent)]" : ""}`}
+          >
+            <Download
+              size={14}
+              aria-hidden="true"
+              className={activeDownloads > 0 ? "animate-pulse" : undefined}
+            />
+          </button>
+
+          {downloadsOpen && (
+            <DownloadsPopover downloads={downloads} onRefresh={() => onDownloadsRefresh?.()} />
+          )}
+        </div>
 
         {onToggleAiSidebar && (
           <button
