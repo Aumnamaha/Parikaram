@@ -119,7 +119,9 @@ export function AiSidebar({ snap, onClose }: AiSidebarProps) {
         });
         const list = r as string[];
         setModels(list);
-        if (list.length > 0) setSelectedModel((prev) => prev || list[0]);
+        // The provider default ("local-model") is often not a real model id, so
+        // switch to the first listed model when the current one is not offered.
+        if (list.length > 0) setSelectedModel((prev) => (list.includes(prev) ? prev : list[0]));
       } catch {
         const prov = providers.find((p) => p.id === selectedProviderId);
         setModels(prov ? [prov.default_model] : []);
@@ -486,6 +488,14 @@ export function AiSidebar({ snap, onClose }: AiSidebarProps) {
               }`}
               style={msg.role === "user" ? { background: "var(--accent-soft)" } : undefined}
             >
+              {msg.role === "assistant" && (
+                <div className="mono mb-1 flex items-center gap-1 text-[9px] text-[var(--text-muted)]">
+                  <span>{msg.providerName ?? currentProvider?.name ?? "AI"}</span>
+                  <span aria-hidden="true">·</span>
+                  <span className="truncate">{msg.model || "default"}</span>
+                  {msg.streaming && <span className="animate-pulse">· generating</span>}
+                </div>
+              )}
               {msg.role === "assistant" && !msg.error ? (
                 <div className="max-w-none">{renderMarkdown(msg.content)}</div>
               ) : (

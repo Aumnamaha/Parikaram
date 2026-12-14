@@ -374,15 +374,9 @@ pub async fn list_provider_models(
             .find_provider(&provider_id)
             .ok_or_else(|| format!("Unknown provider: {}", provider_id))?;
         let base_url = base_url_override.as_deref().unwrap_or(&provider.base_url);
-
-        let api_root_str: String =
-            if base_url.ends_with("/v1") || base_url.ends_with("/v1beta/openai") {
-                let end = base_url.rfind('/').unwrap_or(0);
-                base_url[..end].to_string()
-            } else {
-                base_url.to_string()
-            };
-        (provider.clone(), api_root_str.to_string())
+        // The provider base URL already ends in the API version (/v1), so the
+        // model list lives next to /chat/completions: {base_url}/models.
+        (provider.clone(), base_url.trim_end_matches('/').to_string())
     };
 
     let key: Option<String> = state
@@ -508,8 +502,8 @@ pub async fn stream_ai_chat(
     // Spawn streaming task.
     tauri::async_runtime::spawn(async move {
         let mut full_text_buf = String::new();
-        let mut stream = match builder.send().await {
-            Ok(resp) => resp.bytes_stream(),
+        let response = match builder.send().await {
+            Ok(resp) => resp,
             Err(e) => {
                 let _ = app.emit(
                     "ai-stream-error",
@@ -521,6 +515,24 @@ pub async fn stream_ai_chat(
                 return;
             }
         };
+
+        // A wrong endpoint or a bad model still answers with a body that is not
+        // SSE, so report the status instead of ending with empty text.
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            let snippet: String = body.trim().chars().take(200).collect();
+            let _ = app.emit(
+                "ai-stream-error",
+                AiStreamErrorEvent {
+                    request_id: req.request_id.clone(),
+                    error: format!("HTTP {}: {}", status, snippet),
+                },
+            );
+            return;
+        }
+
+        let mut stream = response.bytes_stream();
 
         while let Some(chunk_result) = stream.next().await {
             if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
