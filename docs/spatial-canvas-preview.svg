@@ -1,0 +1,131 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 440" width="960" height="440" role="img" aria-label="Parikaram Spatial AI Research Canvas: live browser pane beside three parallel AI agent cards connected by glowing edges, with a local LM Studio model status pill">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#0d1017"/>
+      <stop offset="1" stop-color="#080a0f"/>
+    </linearGradient>
+    <linearGradient id="paneGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#131722"/>
+      <stop offset="1" stop-color="#0e1119"/>
+    </linearGradient>
+    <linearGradient id="cardGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#151a28"/>
+      <stop offset="1" stop-color="#101420"/>
+    </linearGradient>
+    <linearGradient id="edgeGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#6366f1"/>
+      <stop offset="1" stop-color="#22d3ee"/>
+    </linearGradient>
+    <linearGradient id="edgeGrad2" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#818cf8"/>
+      <stop offset="1" stop-color="#38bdf8"/>
+    </linearGradient>
+    <filter id="glow" x="-80%" y="-80%" width="260%" height="260%">
+      <feGaussianBlur stdDeviation="3.5" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <filter id="softGlow" x="-80%" y="-80%" width="260%" height="260%">
+      <feGaussianBlur stdDeviation="6" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- Window frame -->
+  <rect x="0.5" y="0.5" width="959" height="439" rx="14" fill="url(#bgGrad)" stroke="#232838"/>
+
+  <!-- Title bar -->
+  <circle cx="24" cy="22" r="5" fill="#f87171"/>
+  <circle cx="42" cy="22" r="5" fill="#fbbf24"/>
+  <circle cx="60" cy="22" r="5" fill="#34d399"/>
+  <text x="80" y="26" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="12.5" fill="#8b93a7">Parikaram — Spatial AI Research Canvas</text>
+  <rect x="760" y="10" width="176" height="24" rx="12" fill="#171c2a" stroke="#2c3347"/>
+  <text x="848" y="26" text-anchor="middle" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="11.5" fill="#a5b4fc">Ctrl/Cmd+Shift+W</text>
+
+  <!-- Browser pane (left) -->
+  <rect x="24" y="56" width="288" height="316" rx="10" fill="url(#paneGrad)" stroke="#2a3044"/>
+  <!-- tab strip -->
+  <rect x="36" y="68" width="120" height="20" rx="6" fill="#1c2233" stroke="#323a52"/>
+  <text x="96" y="82" text-anchor="middle" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="10" fill="#9aa3b8">arxiv.org — paper</text>
+  <circle cx="170" cy="78" r="2" fill="#4ade80"/>
+  <!-- omnibox -->
+  <rect x="36" y="96" width="264" height="22" rx="11" fill="#0c0f16" stroke="#2a3044"/>
+  <text x="52" y="111" font-family="Consolas, Menlo, monospace" font-size="10" fill="#6b7488">https://arxiv.org/abs/2405.xxxxx</text>
+  <!-- page content skeleton -->
+  <rect x="36" y="132" width="180" height="10" rx="3" fill="#2b3247"/>
+  <rect x="36" y="150" width="264" height="7" rx="3" fill="#222839"/>
+  <rect x="36" y="163" width="252" height="7" rx="3" fill="#222839"/>
+  <rect x="36" y="176" width="264" height="7" rx="3" fill="#222839"/>
+  <rect x="36" y="189" width="200" height="7" rx="3" fill="#222839"/>
+  <rect x="36" y="208" width="264" height="60" rx="6" fill="#161b29" stroke="#272e42"/>
+  <text x="48" y="230" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="10" fill="#5d6880">figure / table region</text>
+  <rect x="36" y="280" width="264" height="7" rx="3" fill="#222839"/>
+  <rect x="36" y="293" width="238" height="7" rx="3" fill="#222839"/>
+  <rect x="36" y="306" width="256" height="7" rx="3" fill="#222839"/>
+  <!-- live badge -->
+  <rect x="36" y="330" width="118" height="22" rx="11" fill="#12261c" stroke="#1f4d38"/>
+  <circle cx="50" cy="341" r="3.5" fill="#4ade80" filter="url(#glow)"/>
+  <text x="60" y="345" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="10" fill="#6ee7a8">live browser tab</text>
+
+  <!-- Glowing Bezier edges from browser pane to agent cards -->
+  <path d="M 312 150 C 380 150, 380 118, 448 118" fill="none" stroke="url(#edgeGrad)" stroke-width="2.5" filter="url(#softGlow)" opacity="0.95"/>
+  <path d="M 312 210 C 420 210, 430 224, 512 224" fill="none" stroke="url(#edgeGrad2)" stroke-width="2.5" filter="url(#softGlow)" opacity="0.95"/>
+  <path d="M 312 280 C 400 280, 400 330, 470 330" fill="none" stroke="url(#edgeGrad)" stroke-width="2.5" filter="url(#softGlow)" opacity="0.95"/>
+  <!-- cross-link between agent cards -->
+  <path d="M 700 140 C 760 170, 760 190, 716 214" fill="none" stroke="#4f46e5" stroke-width="1.6" stroke-dasharray="5 4" filter="url(#glow)" opacity="0.8"/>
+  <path d="M 640 250 C 600 280, 590 300, 620 316" fill="none" stroke="#0ea5e9" stroke-dasharray="5 4" stroke-width="1.6" filter="url(#glow)" opacity="0.8"/>
+
+  <!-- Agent card 1 -->
+  <rect x="448" y="66" width="252" height="106" rx="10" fill="url(#cardGrad)" stroke="#3d4666"/>
+  <circle cx="468" cy="88" r="6" fill="#6366f1" filter="url(#glow)"/>
+  <text x="482" y="92" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#e2e6f0">Agent 1 · Paper summary</text>
+  <rect x="464" y="106" width="220" height="6" rx="3" fill="#2a3147"/>
+  <rect x="464" y="119" width="196" height="6" rx="3" fill="#242b3e"/>
+  <rect x="464" y="132" width="210" height="6" rx="3" fill="#242b3e"/>
+  <rect x="464" y="148" width="86" height="14" rx="7" fill="#1b2338" stroke="#33406a"/>
+  <text x="507" y="158" text-anchor="middle" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="9" fill="#93c5fd">streaming…</text>
+
+  <!-- Agent card 2 -->
+  <rect x="512" y="182" width="252" height="106" rx="10" fill="url(#cardGrad)" stroke="#3d4666"/>
+  <circle cx="532" cy="204" r="6" fill="#22d3ee" filter="url(#glow)"/>
+  <text x="546" y="208" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#e2e6f0">Agent 2 · Source compare</text>
+  <rect x="528" y="222" width="220" height="6" rx="3" fill="#2a3147"/>
+  <rect x="528" y="235" width="180" height="6" rx="3" fill="#242b3e"/>
+  <rect x="528" y="248" width="204" height="6" rx="3" fill="#242b3e"/>
+  <rect x="528" y="264" width="98" height="14" rx="7" fill="#12263a" stroke="#1f4d66"/>
+  <text x="577" y="274" text-anchor="middle" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="9" fill="#67e8f9">3 citations</text>
+
+  <!-- Agent card 3 -->
+  <rect x="470" y="300" width="252" height="86" rx="10" fill="url(#cardGrad)" stroke="#3d4666"/>
+  <circle cx="490" cy="322" r="6" fill="#a78bfa" filter="url(#glow)"/>
+  <text x="504" y="326" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#e2e6f0">Agent 3 · Outline draft</text>
+  <rect x="486" y="340" width="220" height="6" rx="3" fill="#2a3147"/>
+  <rect x="486" y="353" width="196" height="6" rx="3" fill="#242b3e"/>
+  <rect x="486" y="364" width="76" height="14" rx="7" fill="#231b38" stroke="#4c3a7a"/>
+  <text x="524" y="374" text-anchor="middle" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="9" fill="#c4b5fd">idle</text>
+
+  <!-- Mini node graph panel (right) -->
+  <rect x="788" y="66" width="148" height="230" rx="10" fill="#0e1220" stroke="#272e42"/>
+  <text x="862" y="88" text-anchor="middle" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="10.5" fill="#8b93a7">node graph</text>
+  <line x1="826" y1="130" x2="886" y2="170" stroke="#4f46e5" stroke-width="1.4" opacity="0.7"/>
+  <line x1="826" y1="130" x2="842" y2="220" stroke="#0ea5e9" stroke-width="1.4" opacity="0.7"/>
+  <line x1="886" y1="170" x2="842" y2="220" stroke="#4f46e5" stroke-width="1.4" opacity="0.7"/>
+  <circle cx="826" cy="130" r="7" fill="#6366f1" filter="url(#glow)"/>
+  <circle cx="886" cy="170" r="7" fill="#22d3ee" filter="url(#glow)"/>
+  <circle cx="842" cy="220" r="7" fill="#a78bfa" filter="url(#glow)"/>
+  <rect x="804" y="252" width="116" height="26" rx="13" fill="#171c2a" stroke="#2c3347"/>
+  <text x="862" y="269" text-anchor="middle" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="9.5" fill="#9aa3b8">3 agents · live</text>
+
+  <!-- LM Studio status pill -->
+  <rect x="24" y="392" width="500" height="30" rx="15" fill="#0f1a14" stroke="#1f4d38"/>
+  <circle cx="44" cy="407" r="4.5" fill="#4ade80" filter="url(#glow)"/>
+  <text x="58" y="411" font-family="Consolas, Menlo, monospace" font-size="11" fill="#6ee7a8">LM Studio connected · qwen4-35b-a3b @ 127.0.0.1:1234/v1</text>
+
+  <!-- Footer caption -->
+  <text x="936" y="411" text-anchor="end" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="10.5" fill="#5c6478">Infinite pan/zoom canvas · parallel AI agents · live tab context</text>
+</svg>

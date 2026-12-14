@@ -1,6 +1,6 @@
 [package]
 name = "parikaram"
-version = "0.1.0"
+version = "0.2.0"
 description = "Parikaram — Native desktop browser & spatial AI work environment"
 authors = ["Aumnamaha"]
 edition = "2021"

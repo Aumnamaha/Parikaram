@@ -443,7 +443,7 @@ export function StartCanvas({ snap, blockedCount, onRefresh, isActive = true }: 
         <footer className="mt-6 flex items-center justify-between border-t border-[var(--stroke-soft)] pt-4">
           <div className="flex items-center gap-2">
             <ParikaramLogo size="sm" variant="dark" />
-            <span className="text-[10px] text-[var(--text-muted)]">Parikaram v0.1.0</span>
+            <span className="text-[10px] text-[var(--text-muted)]">Parikaram v0.2.0</span>
           </div>
           <button
             onClick={() => setAboutOpen(true)}
