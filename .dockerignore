@@ -1,0 +1,10 @@
+@"
+node_modules
+dist
+build
+target
+src-tauri/target
+.git
+.freebuff
+*.log
+"@ | Set-Content -Encoding utf8 .dockerignore

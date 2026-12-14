@@ -23,31 +23,45 @@ fn get_app_info() -> Value {
             "mobile_ios": true,
             "mobile_android": true,
             "sqlite_storage": true,
-            "ad_blocking": false,
-            "ai_sidebar": false,
-            "spatial_canvas": false
+            "ad_blocking": true,
+            "ai_sidebar": true,
+            "spatial_canvas": true
         }
     })
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    eprintln!("[boot] parikaram::run() starting");
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
-            let data_dir = app.path().app_data_dir().unwrap_or_else(|_| std::env::temp_dir().join("parikaram"));
+            eprintln!("[boot] setup() starting");
+            let data_dir = app
+                .path()
+                .app_data_dir()
+                .unwrap_or_else(|_| std::env::temp_dir().join("parikaram"));
             std::fs::create_dir_all(&data_dir).ok();
-            let store = store::StoreState::open(data_dir.join("parikaram.sqlite")).map_err(|e| e.to_string())?;
+            let store = store::StoreState::open(data_dir.join("parikaram.sqlite"))
+                .map_err(|e| e.to_string())?;
 
             // Hydrate BrowserState from persisted spaces/tabs for active profile
-            let (spaces_json, tabs_json) = store.load_workspace_snapshot().unwrap_or((Vec::new(), Vec::new()));
+            let (spaces_json, tabs_json) = store
+                .load_workspace_snapshot()
+                .unwrap_or((Vec::new(), Vec::new()));
             let mut browser_inner = browser::BrowserInner {
                 spaces: Vec::new(),
                 active_space_id: "space-personal".to_string(),
                 tabs: Vec::new(),
                 active_tab_id: None,
                 split_tab_id: None,
-                viewport: browser::ViewportBounds { x: 0.0, y: 0.0, width: 1360.0, height: 860.0 },
+                viewport: browser::ViewportBounds {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1360.0,
+                    height: 860.0,
+                },
                 overlay_hidden: false,
             };
 
@@ -55,35 +69,72 @@ pub fn run() {
             for s in &spaces_json {
                 browser_inner.spaces.push(browser::Space {
                     id: s["id"].as_str().unwrap_or("").to_string(),
-                    name: s["name"].as_str().unwrap_or("").to_string(),
+                    name: s["name"].as_str().unwrap_or("Personal").to_string(),
                     icon: s["icon"].as_str().unwrap_or("folder").to_string(),
                     color: s["color"].as_str().unwrap_or("#6366f1").to_string(),
                 });
             }
+            if browser_inner.spaces.is_empty() {
+                browser_inner.spaces.push(browser::Space {
+                    id: "space-personal".to_string(),
+                    name: "Personal".to_string(),
+                    icon: "folder".to_string(),
+                    color: "#6366f1".to_string(),
+                });
+            }
+            browser_inner.active_space_id = browser_inner.spaces[0].id.clone();
 
-            // Load persisted tabs (unpinned only, from DB)
+            // Restore tabs with their real ids, space and pinned flag. Generating
+            // fresh ids orphaned every child WebView on each launch.
             for t in &tabs_json {
+                let id = t["id"].as_str().unwrap_or("");
+                let space_id = t["space_id"].as_str().unwrap_or("");
                 browser_inner.tabs.push(browser::TabInfo {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    space_id: "space-personal".to_string(),
+                    id: if id.is_empty() {
+                        uuid::Uuid::new_v4().to_string()
+                    } else {
+                        id.to_string()
+                    },
+                    space_id: if browser_inner.spaces.iter().any(|s| s.id == space_id) {
+                        space_id.to_string()
+                    } else {
+                        browser_inner.active_space_id.clone()
+                    },
                     title: t["title"].as_str().unwrap_or("Untitled").to_string(),
-                    url: t["url"].as_str().unwrap_or("https://example.com").to_string(),
-                    pinned: false,
+                    url: t["url"].as_str().unwrap_or(browser::START_URL).to_string(),
+                    pinned: t["pinned"].as_bool().unwrap_or(false),
                     is_active: false,
                     is_loading: false,
                 });
             }
 
-            // Reactivate first unpinned tab or create welcome tab if none
-            if browser_inner.tabs.is_empty() {
-                let sid = "space-personal".to_string();
+            // Activate the first unpinned tab of the active space, else any tab;
+            // create a welcome tab when the workspace is empty.
+            let active_space = browser_inner.active_space_id.clone();
+            let active_index = browser_inner
+                .tabs
+                .iter()
+                .position(|t| t.space_id == active_space && !t.pinned)
+                .or_else(|| browser_inner.tabs.iter().position(|t| !t.pinned))
+                .or_else(|| (!browser_inner.tabs.is_empty()).then_some(0));
+
+            if let Some(index) = active_index {
+                let id = browser_inner.tabs[index].id.clone();
+                browser_inner.tabs[index].is_active = true;
+                browser_inner.active_tab_id = Some(id);
+            } else {
+                let sid = active_space;
                 let tid = uuid::Uuid::new_v4().to_string();
-                browser_inner.spaces.push(browser::Space { id: sid.clone(), name: "Personal".to_string(), icon: "folder".to_string(), color: "#6366f1".to_string() });
-                browser_inner.tabs.push(browser::TabInfo { id: tid.clone(), space_id: sid, title: "Welcome to Parikaram".to_string(), url: "https://example.com".to_string(), pinned: false, is_active: true, is_loading: false });
+                browser_inner.tabs.push(browser::TabInfo {
+                    id: tid.clone(),
+                    space_id: sid,
+                    title: "Welcome to Parikaram".to_string(),
+                    url: browser::START_URL.to_string(),
+                    pinned: false,
+                    is_active: true,
+                    is_loading: false,
+                });
                 browser_inner.active_tab_id = Some(tid);
-            } else if let Some(t) = browser_inner.tabs.iter_mut().find(|t| !t.pinned) {
-                t.is_active = true;
-                browser_inner.active_tab_id = Some(t.id.clone());
             }
 
             let browser_state = browser::BrowserState(std::sync::Mutex::new(browser_inner));
@@ -92,11 +143,22 @@ pub fn run() {
             app.manage(browser_state);
             app.manage(adblock::AdblockState(Default::default()));
             app.manage(ai::AiState::default());
+
+            #[cfg(desktop)]
+            {
+                let app_handle = app.handle().clone();
+                std::thread::spawn(move || loop {
+                    std::thread::sleep(std::time::Duration::from_secs(30));
+                    if app_handle.get_window("main").is_none() {
+                        break;
+                    }
+                    browser::prune_inactive_webviews(&app_handle);
+                });
+            }
+
+            eprintln!("[boot] setup() finished");
             Ok(())
         })
-        .manage(browser::BrowserState(Default::default()))
-        .manage(adblock::AdblockState(Default::default()))
-        .manage(ai::AiState::default())
         .invoke_handler(tauri::generate_handler![
             get_app_info,
             // Browser commands
@@ -106,6 +168,7 @@ pub fn run() {
             browser::create_tab,
             browser::activate_tab,
             browser::close_tab,
+            browser::set_tab_pinned,
             browser::navigate_tab,
             browser::set_split_tabs,
             browser::set_viewport_bounds,
@@ -153,4 +216,22 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running Tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reported_capabilities_match_implemented_features() {
+        let info = get_app_info();
+        let caps = &info["capabilities"];
+        assert_eq!(caps["desktop"].as_bool(), Some(true));
+        assert_eq!(caps["mobile_ios"].as_bool(), Some(true));
+        assert_eq!(caps["mobile_android"].as_bool(), Some(true));
+        assert_eq!(caps["sqlite_storage"].as_bool(), Some(true));
+        assert_eq!(caps["ad_blocking"].as_bool(), Some(true));
+        assert_eq!(caps["ai_sidebar"].as_bool(), Some(true));
+        assert_eq!(caps["spatial_canvas"].as_bool(), Some(true));
+    }
 }

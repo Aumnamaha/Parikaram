@@ -16,11 +16,14 @@ export default defineConfig({
   server: {
     port: 1420,
     strictPort: true,
-    host: true,
+    host,
+    watch: {
+      ignored: ["**/.vs/**", "**/.venv/**", "**/src-tauri/target/**"],
+    },
   },
   preview: {
     port: 1420,
     strictPort: true,
-    host: true,
+    host,
   },
 });

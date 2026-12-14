@@ -1,0 +1,20 @@
+services:
+  parikaram:
+    build: .
+    image: parikaram-app:latest
+    container_name: parikaram-desktop
+    shm_size: "1gb"
+    environment:
+      - DISPLAY=:0
+      - WAYLAND_DISPLAY=wayland-0
+      - XDG_RUNTIME_DIR=/mnt/wslg/runtime-dir
+      - PULSE_SERVER=/mnt/wslg/PulseServer
+    volumes:
+      - /tmp/.X11-unix:/tmp/.X11-unix
+      - /mnt/wslg:/mnt/wslg
+      - parikaram_data:/root/.local/share/com.parikaram.app
+    devices:
+      - /dev/dri:/dev/dri
+
+volumes:
+  parikaram_data:

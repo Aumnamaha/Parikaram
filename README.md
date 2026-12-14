@@ -96,6 +96,10 @@ cargo test --manifest-path src-tauri/Cargo.toml
 cargo build --release --manifest-path src-tauri/Cargo.toml
 ```
 
+### DevOps & Releases
+
+CI/CD workflows, branch protection, version syncing, updater signing keys and required GitHub secrets are documented in [`docs/DEVOPS.md`](docs/DEVOPS.md).
+
 ### Mobile Targets (Tauri v2)
 ```bash
 # iOS
