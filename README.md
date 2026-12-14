@@ -37,12 +37,12 @@ Prebuilt installers are published on [GitHub Releases](https://github.com/Aumnam
 
 | Platform | Installer | Notes |
 |----------|-----------|-------|
-| **Windows 10/11** | `Parikaram_0.3.1_x64-setup.exe` | NSIS setup wizard (recommended) |
-| **Windows 10/11** | `Parikaram_0.3.1_x64_en-US.msi` | MSI package for managed deployments |
-| **macOS** | `Parikaram_0.3.1_x64.dmg` / `Parikaram_0.3.1_aarch64.dmg` | Intel & Apple Silicon |
-| **Linux (experimental)** | `Parikaram_0.3.1_amd64.AppImage`, `.deb` | CI-verified packaging; not device-tested |
+| **Windows 10/11** | `Parikaram_0.3.2_x64-setup.exe` | NSIS setup wizard (recommended) |
+| **Windows 10/11** | `Parikaram_0.3.2_x64_en-US.msi` | MSI package for managed deployments |
+| **macOS** | `Parikaram_0.3.2_x64.dmg` / `Parikaram_0.3.2_aarch64.dmg` | Intel & Apple Silicon |
+| **Linux (experimental)** | `Parikaram_0.3.2_amd64.AppImage`, `.deb` | CI-verified packaging; not device-tested |
 
-> **Unsigned binary notice (Windows):** `Parikaram_0.3.1_x64-setup.exe` and `Parikaram_0.3.1_x64_en-US.msi` are currently **unsigned**. Windows SmartScreen may warn on first launch — click **"More info → Run anyway"** to proceed.
+> **Unsigned binary notice (Windows):** `Parikaram_0.3.2_x64-setup.exe` and `Parikaram_0.3.2_x64_en-US.msi` are currently **unsigned**. Windows SmartScreen may warn on first launch — click **"More info → Run anyway"** to proceed.
 
 > **Docker note:** the repo's `Dockerfile` / `docker-compose.yml` exist for **reproducible Linux builds and CI verification**. They are not an end-user desktop GUI browsing experience.
 
