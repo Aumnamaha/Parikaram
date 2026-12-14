@@ -6,7 +6,7 @@
 
 A lightweight desktop browser and infinite spatial AI research canvas built with Rust, Tauri v2, and OS-native webviews.
 
-**Platform support:** Desktop-first — **Windows 10/11** and **macOS** are the primary, device-tested targets. Linux packages and the iOS/Android Tauri targets are experimental / CI-verified scaffolding rather than device-tested mobile UIs.
+**Platform support:** Desktop-first — **Windows 10/11** and **macOS** are the primary, device-tested targets. Linux packages are experimental. Mobile targets are not supported yet.
 
 ![Parikaram Spatial AI Research Canvas](docs/spatial-canvas-preview.svg)
 
@@ -39,7 +39,7 @@ Prebuilt installers are published on [GitHub Releases](https://github.com/Aumnam
 |----------|-----------|-------|
 | **Windows 10/11** | `Parikaram_0.3.2_x64-setup.exe` | NSIS setup wizard (recommended) |
 | **Windows 10/11** | `Parikaram_0.3.2_x64_en-US.msi` | MSI package for managed deployments |
-| **macOS** | `Parikaram_0.3.2_x64.dmg` / `Parikaram_0.3.2_aarch64.dmg` | Intel & Apple Silicon |
+| **macOS** | `Parikaram_0.3.2_aarch64.dmg` | Apple Silicon only |
 | **Linux (experimental)** | `Parikaram_0.3.2_amd64.AppImage`, `.deb` | CI-verified packaging; not device-tested |
 
 > **Unsigned binary notice (Windows):** `Parikaram_0.3.2_x64-setup.exe` and `Parikaram_0.3.2_x64_en-US.msi` are currently **unsigned**. Windows SmartScreen may warn on first launch — click **"More info → Run anyway"** to proceed.
@@ -60,7 +60,7 @@ Honest trade-offs of this approach:
 
 - **No Chrome Web Store extension runtime** — Tauri webviews cannot load Chrome extensions; Parikaram is not a drop-in replacement for an extension-heavy Chrome workflow.
 - **Ad blocking is page-level, not network-layer** — filtering uses the Brave `adblock` Rust engine (EasyList/EasyPrivacy) with cosmetic filtering and scriptlets via request interception, rather than full Chromium network-stack interception. Some ad networks that require deep network-layer blocking may not be fully covered.
-- **Desktop-first layout** — the multi-webview layout is designed for desktop; the Linux and iOS/Android Tauri targets are experimental scaffolding, not device-tested UIs.
+- **Desktop-first layout** — the multi-webview layout is designed for desktop. Linux packages are experimental, and mobile targets are not supported yet.
 
 ### Modules
 
@@ -152,17 +152,6 @@ cargo build --release --manifest-path src-tauri/Cargo.toml
 ```bash
 npx tauri build            # Production bundle for current platform (.exe/.msi, .dmg, .AppImage/.deb)
 cargo build --release      # Native Rust binary only
-```
-
-### Experimental mobile targets (Tauri v2 — CI-verified scaffolding)
-```bash
-# iOS
-npx tauri ios init     # First time setup
-npx tauri ios dev      # Run on simulator/device
-
-# Android
-npx tauri android init  # First time setup (requires Android SDK)
-npx tauri android dev   # Run on emulator/device
 ```
 
 ### DevOps & Releases

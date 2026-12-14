@@ -6,18 +6,16 @@
 | --- | --- |
 | `main` | Always releasable. Protect it: require CI to pass, block direct pushes, require PR reviews. |
 | `feat/*`, `fix/*` | Short-lived branches; open a PR into `main` to run the fast validation pipeline. |
-| `v*.*.*` tag | Pushing a semver tag (e.g. `v0.1.3`) rebuilds all desktop & mobile installers for that exact version. |
+| `v*.*.*` tag | Pushing a semver tag (e.g. `v0.1.3`) rebuilds all desktop installers for that exact version. |
 
-Every push to `main` that modifies application code (`src/**`, `src-tauri/**`, manifests, or release workflows) automatically runs the change-aware release pipeline: it bumps the version from Conventional Commits, syncs all manifests, pushes the `vX.Y.Z` tag, validates TypeScript/Rust/tests, rebuilds all desktop installers + mobile artifacts, and publishes them to GitHub Releases. Docs-only pushes skip installer rebuilds automatically.
+A push to `main` runs CI only (frontend build and Rust checks). A release starts when you push a `v*.*.*` tag: the pipeline syncs the manifests to that version, builds the desktop installers and publishes them as a draft GitHub Release. To release, bump the version, push `main`, then push the tag.
 
 ## Workflows
 
 | Workflow | Trigger | What it does |
 | --- | --- | --- |
-| `.github/workflows/ci.yml` | PR / push to any branch | Frontend types + build; Rust fmt, clippy (`-D warnings`), unit/integration tests. |
-| `.github/workflows/release.yml` | Push to `main`, `v*` tag, or manual dispatch | Change detection + auto-semver tag bump (`scripts/release-bump.mjs`), verify gate, native macOS (arm64 + x86_64), Windows (`.msi` + `-setup.exe`), and Linux (`.AppImage` + `.deb`) builds via `tauri-action`, plus mobile artifact attachment. |
-| `.github/workflows/audit.yml` | Weekly cron, lockfile changes, manual dispatch | `cargo audit` for Rust CVEs and `npm audit --audit-level=high` for npm vulnerabilities. |
-| `.github/workflows/mobile.yml` | `v*` tag, `workflow_call` from `release.yml`, or manual dispatch | Android AAB and iOS IPA validation builds; uploads artifacts (unsigned). |
+| `.github/workflows/ci.yml` | Push to `main`, PR into `main` | Frontend build; Rust fmt, clippy (`-D warnings`), unit/integration tests. |
+| `.github/workflows/release.yml` | Push of a `v*` tag | Builds macOS arm64, Windows (`.msi` + `-setup.exe`) and Linux (`.AppImage` + `.deb`) installers via `tauri-action` and publishes a draft release. |
 
 CI deliberately does **not** set `RUSTFLAGS="-Dwarnings"` globally because that would also fail on warnings from third-party crates. Clippy enforces warnings-as-errors for Parikaram itself.
 
@@ -66,7 +64,7 @@ If you later regenerate the key with a password, also add:
 TAURI_SIGNING_PRIVATE_KEY_PASSWORD
 ```
 
-`tauri-action` generates `latest.json` alongside the installers when that secret is present, which is what the configured endpoint consumes:
+`tauri-action` writes `latest.json` only when the bundle creates updater artifacts. `bundle.createUpdaterArtifacts` is `false` in `src-tauri/tauri.conf.json`, so the app's update endpoint gets no file until you set it to `true` and add the secret above:
 
 ```text
 https://github.com/Aumnamaha/Parikaram/releases/latest/download/latest.json
@@ -74,9 +72,8 @@ https://github.com/Aumnamaha/Parikaram/releases/latest/download/latest.json
 
 ## Platform signing (required before public distribution)
 
-- **macOS**: Apple Developer ID certificate + notarization. Add `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID` secrets and uncomment them in `release.yml`. Without this, Gatekeeper will reject the app.
+- **macOS**: Apple Developer ID certificate + notarization. Add `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_ID`, `APPLE_PASSWORD` and `APPLE_TEAM_ID` as `env:` entries in the `tauri-action` step of `release.yml`. Without this, Gatekeeper will reject the app.
 - **Windows**: EV or Azure Trusted Signing certificate to avoid SmartScreen warnings on the WebView2 bootstrapper installer.
-- **Mobile**: `mobile.yml` builds unsigned validation artifacts. Store submission needs Apple signing (`IOS_CERTIFICATE`, `IOS_CERTIFICATE_PASSWORD`, `IOS_MOBILE_PROVISION`) and Android keystore signing.
 
 ## Notes
 

@@ -4,7 +4,7 @@ A lightweight desktop browser and infinite spatial AI research canvas built with
 
 Built on **`Tauri v2 + Rust`** (OS-native webviews: WebView2 on Windows, WKWebView on macOS), **`React 19 + TypeScript 5`**, **`Tailwind CSS v4`**.
 
-**Platform status:** Desktop-first — Windows 10/11 and macOS are the primary, device-tested targets. Linux packages and the iOS/Android Tauri targets are experimental / CI-verified scaffolding rather than device-tested mobile UIs.
+**Platform status:** Desktop-first — Windows 10/11 and macOS are the primary, device-tested targets. Linux packages are experimental. Mobile targets are not supported yet.
 
 ## Architecture & Trade-offs
 
@@ -37,4 +37,4 @@ Built on **`Tauri v2 + Rust`** (OS-native webviews: WebView2 on Windows, WKWebVi
 
 ### Phase 6: Infinite Spatial Work Mode Canvas & Mobile Packaging
 - [x] 6.1 Pan/zoom spatial Work Canvas with parallel AI agent web cards, tables & code blocks
-- [x] 6.2 End-to-end test suite (42 tests: 37 unit + 5 integration), cross-platform bundle config (Windows/macOS verified; Linux/iOS/Android experimental CI scaffolding), and release build verification
+- [x] 6.2 End-to-end test suite (42 tests: 37 unit + 5 integration), cross-platform bundle config (Windows/macOS verified; Linux experimental), and release build verification

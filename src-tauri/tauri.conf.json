@@ -55,7 +55,7 @@
             "icons/icon.ico"
         ],
         "category": "Productivity",
-        "shortDescription": "Lightweight native desktop and mobile browser with spatial AI work environment",
+        "shortDescription": "Lightweight native desktop browser with a spatial AI work environment",
         "windows": {
             "webviewInstallMode": {
                 "type": "embedBootstrapper"
@@ -63,12 +63,6 @@
         },
         "macOS": {
             "minimumSystemVersion": "13.0"
-        },
-        "iOS": {
-            "minimumSystemVersion": "16.0"
-        },
-        "android": {
-            "minSdkVersion": 24
         }
     }
 }
