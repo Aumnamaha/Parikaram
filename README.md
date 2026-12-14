@@ -1,8 +1,28 @@
+<p align="center">
+  <img src="public/logos/parikaram-logo-dark.png" alt="Parikaram" width="180" style="border-radius:16px;" />
+</p>
+
 # Parikaram
 
 **Lightweight native desktop browser and spatial AI work environment.**
 
 Built on Tauri v2 + Rust (WKWebView on macOS, WebView2 on Windows, mobile-ready iOS/Android targets) with React 19 + TypeScript + Tailwind v4. Designed to match and exceed the Zephium browser experience.
+
+---
+
+## Download & Install (For Friends & Testers)
+
+Prebuilt installers for **v0.1.0** are published on [GitHub Releases](https://github.com/Aumnamaha/Parikaram/releases):
+
+| Platform | Installer | Notes |
+|----------|-----------|-------|
+| **Windows** | `Parikaram_0.1.0_x64-setup.exe` | NSIS setup wizard (recommended) |
+| **Windows** | `Parikaram_0.1.0_x64_en-US.msi` | MSI package for managed deployments |
+| **macOS** | `Parikaram_0.1.0_x64.dmg` / `Parikaram_0.1.0_aarch64.dmg` | Intel & Apple Silicon |
+| **Linux** | `Parikaram_0.1.0_amd64.AppImage`, `.deb` | AppImage runs anywhere; .deb for Debian/Ubuntu |
+| **Docker** | `docker build -t parikaram:0.1.0 .` | Container build from the repo root |
+
+After installing, open Parikaram and press `Ctrl+Shift+A` (or click the ⓘ in the sidebar) to open **About Parikaram** for version, specs, and shortcuts.
 
 ---
 
@@ -43,7 +63,11 @@ Built on Tauri v2 + Rust (WKWebView on macOS, WebView2 on Windows, mobile-ready 
 | `Ctrl+Shift+D` | Toggle Workspace Drawer (History/Notes/Tasks) |
 | `Ctrl+E` | Toggle AI Assistant Sidebar |
 | `Ctrl+Shift+Space` | Open Command Palette |
+| `Ctrl+K` | Toggle Command Palette |
+| `Ctrl+B` | Toggle sidebar |
 | `Ctrl+Shift+W` | Switch to Spatial Work Canvas / Browser Mode |
+| `Ctrl+Shift+A` | About Parikaram (version, specs, shortcuts) |
+| `Esc` | Close overlays / exit Zen mode |
 
 ---
 
@@ -121,6 +145,6 @@ cargo build --release     # Native Rust binary only
 
 ## Testing Status
 
-- **Unit Tests**: 30 passing (browser, store, adblock, ai modules)
+- **Unit Tests**: 36 passing (browser, store, adblock, ai modules)
 - **Integration Tests**: 5 passing (cross-module E2E workflows)
-- **Total**: 35 tests, 0 failures, 0 warnings
+- **Total**: 41 tests, 0 failures, 0 warnings

@@ -12,11 +12,13 @@ import {
   Search,
   Sparkles,
   Youtube,
+  Info,
 } from "lucide-react";
 import type { BrowserSnapshot } from "../types/browser";
 import { getFavicon, getHost } from "../lib/url";
 import { isStartUrl } from "../lib/start-page";
 import { ShortcutBadge } from "./ShortcutBadge";
+import { AboutModal, ParikaramLogo } from "./ParikaramLogo";
 
 interface StartCanvasProps {
   snap: BrowserSnapshot;
@@ -80,6 +82,7 @@ export function StartCanvas({ snap, blockedCount, onRefresh, isActive = true }: 
   const [scratch, setScratch] = useState(() => readScratch(spaceId));
   const [sessionSeconds, setSessionSeconds] = useState(0);
   const [heapMb, setHeapMb] = useState(0);
+  const [aboutOpen, setAboutOpen] = useState(false);
   const scratchTimerRef = useRef<number | null>(null);
   const scratchValueRef = useRef(scratch);
 
@@ -139,15 +142,7 @@ export function StartCanvas({ snap, blockedCount, onRefresh, isActive = true }: 
         <header className="animate-rise flex flex-wrap items-start justify-between gap-4">
           <div>
             <div className="mb-2 flex items-center gap-2">
-              <span
-                className="flex h-9 w-9 items-center justify-center rounded-[12px] border border-[var(--stroke)]"
-                style={{
-                  background: `radial-gradient(120% 120% at 30% 20%, color-mix(in srgb, ${accent} 45%, transparent), transparent 70%), var(--glass-quiet)`,
-                }}
-                aria-hidden="true"
-              >
-                <Sparkles size={16} style={{ color: accent }} />
-              </span>
+              <ParikaramLogo size="sm" variant="dark" framed />
               <span className="text-[10px] font-semibold uppercase tracking-[0.28em] text-[var(--text-muted)]">
                 Spatial workspace
               </span>
@@ -172,6 +167,14 @@ export function StartCanvas({ snap, blockedCount, onRefresh, isActive = true }: 
             <span className="glass-soft mono rounded-full px-2.5 py-1 text-[10px] text-[var(--text-secondary)]">
               {snap.tabs.length} tabs
             </span>
+            <button
+              onClick={() => setAboutOpen(true)}
+              className="glass-soft mono flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[10px] text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)]"
+              aria-label="About Parikaram"
+            >
+              <Info size={10} aria-hidden="true" />
+              About Parikaram
+            </button>
           </div>
         </header>
 
@@ -370,7 +373,23 @@ export function StartCanvas({ snap, blockedCount, onRefresh, isActive = true }: 
             </div>
           </section>
         </div>
+
+        {/* ── Brand footer ── */}
+        <footer className="mt-6 flex items-center justify-between border-t border-[var(--stroke-soft)] pt-4">
+          <div className="flex items-center gap-2">
+            <ParikaramLogo size="sm" variant="dark" />
+            <span className="text-[10px] text-[var(--text-muted)]">Parikaram v0.1.0</span>
+          </div>
+          <button
+            onClick={() => setAboutOpen(true)}
+            className="text-[10.5px] text-[var(--text-muted)] underline-offset-2 transition-colors hover:text-[var(--text-primary)] hover:underline"
+          >
+            About Parikaram
+          </button>
+        </footer>
       </div>
+
+      {aboutOpen && <AboutModal onClose={() => setAboutOpen(false)} />}
     </div>
   );
 }

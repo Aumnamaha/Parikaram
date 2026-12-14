@@ -25,6 +25,7 @@ import {
   Users,
   Calendar,
   Tag,
+  Info,
 } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import type { BrowserSnapshot } from "../types/browser";
@@ -36,6 +37,7 @@ import { isStartUrl } from "../lib/start-page";
 import { THEMES, type ThemeId } from "../lib/theme";
 import { formatShortcut } from "../utils/shortcuts";
 import { ShortcutBadge } from "./ShortcutBadge";
+import { AboutModal, ParikaramLogo } from "./ParikaramLogo";
 
 interface SidebarProps {
   snap: BrowserSnapshot | null;
@@ -103,6 +105,7 @@ export function Sidebar({
 }: SidebarProps) {
   const [showSpaceCreator, setShowSpaceCreator] = useState(false);
   const [newSpaceName, setNewSpaceName] = useState("");
+  const [aboutOpen, setAboutOpen] = useState(false);
   const [newSpaceIcon] = useState("folder");
   const [newSpaceColor, setNewSpaceColor] = useState("#6366f1");
 
@@ -228,23 +231,34 @@ export function Sidebar({
       {/* Header */}
       <div className="flex items-center justify-between px-3.5 pb-2 pt-3">
         <div className="flex items-center gap-2">
-          <span
-            aria-hidden="true"
-            className="h-2 w-2 rounded-full"
-            style={{ backgroundColor: accent, boxShadow: `0 0 10px ${activeSpace?.color ?? "var(--accent)"}` }}
-          />
+          <ParikaramLogo size="sm" variant="dark" />
           <span className="text-[10px] font-semibold uppercase tracking-[0.28em] text-[var(--text-secondary)]">
             Parikaram
           </span>
+          <span
+            aria-hidden="true"
+            className="h-1.5 w-1.5 rounded-full"
+            style={{ backgroundColor: accent, boxShadow: `0 0 10px ${activeSpace?.color ?? "var(--accent)"}` }}
+          />
         </div>
-        <button
-          onClick={onToggleCollapse}
-          aria-label="Collapse sidebar"
-          title={`Collapse sidebar (${formatShortcut(["Mod", "B"])})`}
-          className="icon-btn h-6 min-w-6"
-        >
-          <ChevronLeft size={14} />
-        </button>
+        <div className="flex items-center gap-1">
+          <button
+            onClick={() => setAboutOpen(true)}
+            aria-label="About Parikaram"
+            title="About Parikaram"
+            className="icon-btn h-6 min-w-6"
+          >
+            <Info size={13} />
+          </button>
+          <button
+            onClick={onToggleCollapse}
+            aria-label="Collapse sidebar"
+            title={`Collapse sidebar (${formatShortcut(["Mod", "B"])})`}
+            className="icon-btn h-6 min-w-6"
+          >
+            <ChevronLeft size={14} />
+          </button>
+        </div>
       </div>
 
       <div className="flex-1 overflow-y-auto px-2.5 pb-2">
@@ -484,6 +498,8 @@ export function Sidebar({
           </span>
         </div>
       </div>
+
+      {aboutOpen && <AboutModal onClose={() => setAboutOpen(false)} />}
     </aside>
   );
 }
