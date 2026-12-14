@@ -228,6 +228,32 @@ fn parse_anthropic_delta(json_line: &str) -> Option<String> {
     None
 }
 
+/// Normalize an OpenAI-compatible base URL so `<base>/models` and
+/// `<base>/chat/completions` always hit valid endpoints.
+///
+/// Trims surrounding whitespace and trailing `/`, then appends `/v1`
+/// whenever the URL has no path component (e.g. `http://host:port`).
+/// Existing `/v1`, `/v1beta`, or custom subpaths are preserved unchanged.
+pub fn normalize_openai_base_url(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    match trimmed.find("://") {
+        Some(scheme_sep) => {
+            let after_scheme = &trimmed[scheme_sep + 3..];
+            if after_scheme.contains('/') {
+                // Has a path component: keep /v1, /v1beta, or custom subpath.
+                trimmed.to_string()
+            } else {
+                format!("{}/v1", trimmed)
+            }
+        }
+        // Not an absolute URL; leave as-is.
+        None => trimmed.to_string(),
+    }
+}
+
 /// Build a system prompt that includes active-tab page context.
 pub fn build_system_prompt_with_context(
     page_title: Option<&str>,
@@ -375,14 +401,10 @@ pub async fn list_provider_models(
             .ok_or_else(|| format!("Unknown provider: {}", provider_id))?;
         let base_url = base_url_override.as_deref().unwrap_or(&provider.base_url);
 
-        let api_root_str: String =
-            if base_url.ends_with("/v1") || base_url.ends_with("/v1beta/openai") {
-                let end = base_url.rfind('/').unwrap_or(0);
-                base_url[..end].to_string()
-            } else {
-                base_url.to_string()
-            };
-        (provider.clone(), api_root_str.to_string())
+        // Normalize so a bare `http://host:port` override always queries
+        // `<base>/v1/models` on LM Studio / OpenAI-compatible servers.
+        let api_root_str = normalize_openai_base_url(base_url);
+        (provider.clone(), api_root_str)
     };
 
     let key: Option<String> = state
@@ -456,11 +478,11 @@ pub async fn stream_ai_chat(
         let prov = inner
             .find_provider(&req.provider_id)
             .ok_or_else(|| format!("Unknown provider: {}", req.provider_id))?;
-        let url = if let Some(ref override_url) = req.base_url_override {
+        let url = normalize_openai_base_url(&if let Some(ref override_url) = req.base_url_override {
             override_url.clone()
         } else {
             prov.base_url.clone()
-        };
+        });
         (url, prov.kind.clone())
     };
 
@@ -469,6 +491,36 @@ pub async fn stream_ai_chat(
         ai.0.lock()
             .map_err(|e| e.to_string())?
             .get_api_key(&req.provider_id);
+
+    // LM Studio rejects the placeholder `"local-model"` id: when the caller
+    // sends an empty or placeholder model, resolve the first actually loaded
+    // model (e.g. `qwen4-35b-a3b`) from `<base>/v1/models`.
+    let mut model = req.model.trim().to_string();
+    if req.provider_id == "lmstudio" && (model.is_empty() || model == "local-model") {
+        let client = reqwest::Client::new();
+        let mut builder = client.get(format!("{}/models", base_url));
+        if let Some(ref key) = api_key {
+            builder = builder.bearer_auth(key.as_str());
+        }
+        if let Ok(resp) = builder.send().await {
+            if let Ok(body) = resp.json::<serde_json::Value>().await {
+                if let Some(first_id) = body
+                    .get("data")
+                    .and_then(|v| v.as_array())
+                    .and_then(|arr| arr.first())
+                    .and_then(|o| o.get("id"))
+                    .and_then(|i| i.as_str())
+                {
+                    if !first_id.is_empty() {
+                        model = first_id.to_string();
+                    }
+                }
+            }
+        }
+        if model.is_empty() {
+            model = "local-model".to_string();
+        }
+    }
 
     // Build messages with optional page context.
     let mut messages = req.messages.clone();
@@ -484,7 +536,7 @@ pub async fn stream_ai_chat(
 
     let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
     let mut payload = serde_json::Map::new();
-    payload.insert("model".into(), serde_json::Value::String(req.model.clone()));
+    payload.insert("model".into(), serde_json::Value::String(model.clone()));
     payload.insert(
         "messages".into(),
         serde_json::to_value(&messages).map_err(|e| e.to_string())?,
@@ -581,7 +633,7 @@ pub async fn stream_ai_chat(
                 request_id: req.request_id,
                 full_text: full_text_buf,
                 provider_id: req.provider_id,
-                model: req.model,
+                model,
             },
         );
     });
@@ -709,6 +761,41 @@ mod tests {
         assert!(prompt.contains("Rust Programming Language"));
         assert!(prompt.contains("rust-lang.org"));
         assert!(prompt.contains("A language for reliable software."));
+    }
+
+    #[test]
+    fn test_normalize_openai_base_url() {
+        // Bare host:port must gain /v1 so /models and /chat/completions resolve.
+        assert_eq!(
+            normalize_openai_base_url("http://172.30.224.1:1234"),
+            "http://172.30.224.1:1234/v1"
+        );
+        // Trailing slash is trimmed, existing /v1 preserved.
+        assert_eq!(
+            normalize_openai_base_url("http://172.30.224.1:1234/v1/"),
+            "http://172.30.224.1:1234/v1"
+        );
+        // Canonical OpenAI URL passes through unchanged.
+        assert_eq!(
+            normalize_openai_base_url("https://api.openai.com/v1"),
+            "https://api.openai.com/v1"
+        );
+        // Whitespace and trailing slashes on a bare localhost override.
+        assert_eq!(
+            normalize_openai_base_url("  http://localhost:1234/  "),
+            "http://localhost:1234/v1"
+        );
+        // Custom subpaths and /v1beta endpoints are preserved.
+        assert_eq!(
+            normalize_openai_base_url("https://openrouter.ai/api/v1"),
+            "https://openrouter.ai/api/v1"
+        );
+        assert_eq!(
+            normalize_openai_base_url("https://generativelanguage.googleapis.com/v1beta/openai"),
+            "https://generativelanguage.googleapis.com/v1beta/openai"
+        );
+        // Empty input stays empty.
+        assert_eq!(normalize_openai_base_url("   "), "");
     }
 
     #[test]

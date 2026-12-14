@@ -26,6 +26,20 @@ const QUICK_ACTIONS: QuickAction[] = [
   { label: "Explain Concepts", prompt: "Explain the technical concepts on this page in simple terms." },
 ];
 
+/**
+ * Mirror of the Rust `normalize_openai_base_url`: trim whitespace and trailing
+ * slashes, then append `/v1` when the URL has no path component so that
+ * `http://host:port` overrides still hit `/v1/models` and `/v1/chat/completions`.
+ */
+export function normalizeBaseUrl(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, "");
+  if (!trimmed) return trimmed;
+  const schemeIdx = trimmed.indexOf("://");
+  if (schemeIdx === -1) return trimmed;
+  const afterScheme = trimmed.slice(schemeIdx + 3);
+  return afterScheme.includes("/") ? trimmed : `${trimmed}/v1`;
+}
+
 function renderMarkdown(text: string): React.ReactNode[] {
   const lines = text.split("\n");
   const elements: React.ReactNode[] = [];
@@ -109,23 +123,35 @@ export function AiSidebar({ snap, onClose }: AiSidebarProps) {
       .catch(console.error);
   }, []);
 
-  // Load models for the selected provider.
+  // Load models for the selected provider. Debounced (~400ms) so typing a
+  // Base URL override does not fire a request per keystroke; whenever the
+  // Weight selection is blank or the "local-model" placeholder, the first
+  // loaded model (e.g. qwen4-35b-a3b) is auto-selected.
   useEffect(() => {
-    const loadModels = async () => {
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
       try {
+        const normalizedOverride = normalizeBaseUrl(baseUrlOverride);
         const r = await invoke<string[]>("list_provider_models", {
           providerId: selectedProviderId,
-          baseUrlOverride: baseUrlOverride || null,
+          baseUrlOverride: normalizedOverride || null,
         });
+        if (cancelled) return;
         const list = r as string[];
         setModels(list);
-        if (list.length > 0) setSelectedModel((prev) => prev || list[0]);
+        if (list.length > 0) {
+          setSelectedModel((prev) => (!prev || prev === "local-model" ? list[0] : prev));
+        }
       } catch {
+        if (cancelled) return;
         const prov = providers.find((p) => p.id === selectedProviderId);
         setModels(prov ? [prov.default_model] : []);
       }
+    }, 400);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
     };
-    loadModels();
   }, [selectedProviderId, baseUrlOverride, providers]);
 
   // The command palette can hand the current page to the assistant.
@@ -227,7 +253,7 @@ export function AiSidebar({ snap, onClose }: AiSidebarProps) {
           request_id: requestId,
           provider_id: selectedProviderId,
           model: selectedModel,
-          base_url_override: baseUrlOverride.trim() || null,
+          base_url_override: normalizeBaseUrl(baseUrlOverride) || null,
           messages: [...history, { role: "user", content: text }],
           page_context: getPageContext(),
           temperature: 0.7,
@@ -378,7 +404,11 @@ export function AiSidebar({ snap, onClose }: AiSidebarProps) {
               type="text"
               value={baseUrlOverride}
               onChange={(e) => setBaseUrlOverride(e.target.value)}
-              placeholder={`Default: ${currentProvider?.base_url ?? ""}`}
+              placeholder={
+                currentProvider?.base_url
+                  ? `Default: ${normalizeBaseUrl(currentProvider.base_url)} (/v1 auto-appended if omitted)`
+                  : "http://127.0.0.1:1234/v1"
+              }
               className="field mono text-[11px]"
             />
 
