@@ -15,7 +15,16 @@ import { ShortcutBadge } from "./ShortcutBadge";
 export type ParikaramLogoVariant = "dark" | "light";
 export type ParikaramLogoSize = "sm" | "md" | "lg";
 
-const LOGO_PX: Record<ParikaramLogoSize, number> = { sm: 18, md: 28, lg: 46 };
+const LOGO_PX: Record<ParikaramLogoSize, number> = { sm: 20, md: 28, lg: 44 };
+
+/* Exact polygon vertices traced from public/logos/parikaram-logo-dark.png
+   (component 1: wide upper-right hexagonal "P" arch; component 2: lower-left
+   angled stem with horizontal top-left wing). Normalized to a 0..100 viewBox
+   over the mark's tight bounding box so the SVG matches the brand mark 1:1. */
+const MARK_ARCH_POINTS =
+  "25.7,0.4 12.45,25.2 73.09,25.6 75.9,32.8 63.86,60.8 87.95,60.8 100,32.8 85.94,0.4";
+const MARK_STEM_POINTS =
+  "0.4,36.4 10.44,60.4 24.1,61.6 7.63,100 35.74,100 55.82,53.2 49,36.4";
 
 interface ParikaramLogoProps {
   size?: ParikaramLogoSize;
@@ -45,10 +54,10 @@ export function ParikaramLogo({
       role="img"
       style={{ display: "block" }}
     >
-      {/* Top angular hook of the geometric P */}
-      <polygon points="14,10 86,10 86,28 66,48 40,48 60,28 14,28" fill={mark} />
-      {/* Lower angled stem, separated by a diagonal seam */}
-      <polygon points="48,56 68,56 54,90 24,90 38,72 28,72" fill={mark} />
+      {/* Component 1: wide upper-right hexagonal P arch */}
+      <polygon points={MARK_ARCH_POINTS} fill={mark} />
+      {/* Component 2: lower-left angled stem with top-left wing */}
+      <polygon points={MARK_STEM_POINTS} fill={mark} />
     </svg>
   );
 

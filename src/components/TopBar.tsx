@@ -22,6 +22,7 @@ import { getHost } from "../lib/url";
 import { isStartUrl } from "../lib/start-page";
 import { formatShortcut } from "../utils/shortcuts";
 import { ShortcutBadge } from "./ShortcutBadge";
+import { AboutModal, ParikaramLogo } from "./ParikaramLogo";
 
 interface TopBarProps {
   snap: BrowserSnapshot | null;
@@ -63,6 +64,7 @@ export function TopBar({
 }: TopBarProps) {
   const [omniboxDraft, setOmniboxDraft] = useState<string | null>(null);
   const [extensionsOpen, setExtensionsOpen] = useState(false);
+  const [aboutOpen, setAboutOpen] = useState(false);
   const omniboxRef = useRef<HTMLInputElement>(null);
   const extensionsRef = useRef<HTMLDivElement>(null);
 
@@ -157,19 +159,17 @@ export function TopBar({
     <header className="chrome-bar select-none" style={drag} data-tauri-drag-region>
       {/* ── Left: wordmark and history navigation ── */}
       <div className="flex shrink-0 items-center gap-2" style={noDrag}>
-        <div className="flex items-center gap-2 pr-1">
-          <span
-            aria-hidden="true"
-            className="h-2 w-2 rounded-full"
-            style={{
-              backgroundColor: "var(--accent)",
-              boxShadow: "0 0 10px var(--accent-glow), 0 0 2px var(--accent)",
-            }}
-          />
+        <button
+          onClick={() => setAboutOpen(true)}
+          aria-label="About Parikaram"
+          title="About Parikaram"
+          className="flex items-center gap-2 rounded-[8px] px-1 py-0.5 pr-1 transition-colors hover:bg-[var(--glass-quiet)]"
+        >
+          <ParikaramLogo size="sm" variant="dark" />
           <span className="text-[13px] font-semibold tracking-[-0.01em] text-[var(--text-primary)]">
             Parikaram
           </span>
-        </div>
+        </button>
 
         <span aria-hidden="true" className="mx-0.5 h-4 w-px bg-[var(--stroke)]" />
 
@@ -461,6 +461,8 @@ export function TopBar({
           ))}
         </div>
       </div>
+
+      {aboutOpen && <AboutModal onClose={() => setAboutOpen(false)} />}
     </header>
   );
 }
