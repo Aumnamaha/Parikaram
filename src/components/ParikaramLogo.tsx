@@ -163,7 +163,7 @@ export function AboutModal({ onClose }: { onClose: () => void }) {
                 Parikaram
               </h2>
               <span className="rounded-full border border-[var(--stroke)] bg-[var(--glass-quiet)] px-2 py-0.5 text-[10px] font-semibold tracking-wide text-[var(--accent)]">
-                v0.2.0
+                v0.3.1
               </span>
             </div>
             <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">

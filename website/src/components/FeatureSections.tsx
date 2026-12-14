@@ -398,7 +398,7 @@ export function WorkSection() {
 const DEFAULT_SCRATCHPAD = [
   "# Launch plan",
   "",
-  "- **Ship** the v0.2.0 release notes",
+  "- **Ship** the v0.3.1 release notes",
   "- Compare `LM Studio` vs `Ollama` latency",
   "- Draft the orbital UI concept for Parikaram",
 ].join("\n");
@@ -674,7 +674,7 @@ const FAQS: Array<[string, string]> = [
   ],
   [
     "Which platforms can I download?",
-    "Windows (.exe and .msi) and macOS (.dmg) are device-tested and available in the v0.2.0 release. Linux (.AppImage and .deb) packages are CI-verified but experimental; iOS and Android targets are scaffolding only, not device-tested apps.",
+    "Windows (.exe and .msi) and macOS (.dmg) are device-tested and available in the v0.3.1 release. Linux (.AppImage and .deb) packages are CI-verified but experimental; iOS and Android targets are scaffolding only, not device-tested apps.",
   ],
 ];
 
@@ -729,7 +729,7 @@ const CONSTELLATION_NODES = [
   { label: "Releases", x: 250, y: 34 },
   { label: "Issues", x: 420, y: 70 },
   { label: "You", x: 545, y: 40 },
-  { label: "v0.2.0", x: 340, y: 118 },
+  { label: "v0.3.1", x: 340, y: 118 },
 ];
 
 const CONSTELLATION_EDGES: Array<[number, number]> = [
@@ -800,7 +800,7 @@ export function CommunitySection() {
             <a href={RELEASES_URL} target="_blank" rel="noreferrer" className="card block h-full p-6 transition-colors hover:border-[var(--color-nebula-violet)]/40">
               <Star size={18} className="text-[var(--color-star-gold)]" />
               <h3 className="mt-3 text-[15.5px] font-semibold">Releases as they ship</h3>
-              <p className="mt-1 text-[12.5px] text-[var(--color-muted)]">v0.2.0 is out now — Windows, macOS and Linux builds on every release.</p>
+              <p className="mt-1 text-[12.5px] text-[var(--color-muted)]">v0.3.1 is out now — Windows, macOS and Linux builds on every release.</p>
             </a>
           </Reveal>
           <Reveal delay={0.14}>
@@ -844,7 +844,7 @@ export function FooterCta() {
             <div className="relative mt-8 flex flex-wrap items-center justify-center gap-3">
               <a href={RELEASES_URL} className="btn-primary">
                 <Download size={15} />
-                Download v0.2.0
+                Download v0.3.1
               </a>
               <a href={GITHUB_URL} target="_blank" rel="noreferrer" className="btn-ghost">
                 <Github size={15} />

@@ -122,7 +122,7 @@ export function HeroShowcase() {
       <div className="container-page relative z-10 flex flex-col items-center pb-20 pt-36 text-center">
         <a href={RELEASES_URL} className="chip fade-up">
           <Sparkles size={13} className="text-[var(--color-star-gold)]" />
-          v0.2.0 Public Release · Windows, macOS &amp; Linux
+          v0.3.1 Public Release · Windows, macOS &amp; Linux
         </a>
 
         <h1 className="text-display mt-6 max-w-[880px] fade-up" style={{ animationDelay: "0.08s" }}>
@@ -138,7 +138,7 @@ export function HeroShowcase() {
         <div className="mt-8 flex flex-wrap items-center justify-center gap-3 fade-up" style={{ animationDelay: "0.24s" }}>
           <a href={RELEASES_URL} className="btn-primary">
             <Download size={15} />
-            Download v0.2.0
+            Download v0.3.1
           </a>
           <a href={GITHUB_URL} target="_blank" rel="noreferrer" className="btn-ghost">
             <Github size={15} />

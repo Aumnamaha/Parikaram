@@ -4,7 +4,7 @@ import { ParikaramMark } from "./ParikaramMark";
 
 const GITHUB_URL = "https://github.com/Aumnamaha/Parikaram";
 const RELEASES_URL = `${GITHUB_URL}/releases`;
-const VERSION = "v0.2.0";
+const VERSION = "v0.3.1";
 
 const NAV_LINKS: Array<{ label: string; href: string }> = [
   { label: "Browser", href: "#browser" },
