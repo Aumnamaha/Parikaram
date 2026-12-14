@@ -516,12 +516,18 @@ pub async fn stream_ai_chat(
             }
         };
 
-        // A wrong endpoint or a bad model still answers with a body that is not
-        // SSE, so report the status instead of ending with empty text.
-        if !response.status().is_success() {
-            let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            let snippet: String = body.trim().chars().take(200).collect();
+        // A wrong endpoint answers with a body that is not SSE, so report the
+        // status instead of ending with empty text.
+        let status = response.status();
+        if !status.is_success() {
+            let snippet: String = response
+                .text()
+                .await
+                .unwrap_or_default()
+                .trim()
+                .chars()
+                .take(200)
+                .collect();
             let _ = app.emit(
                 "ai-stream-error",
                 AiStreamErrorEvent {

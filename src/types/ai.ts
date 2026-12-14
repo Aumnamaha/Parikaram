@@ -49,7 +49,6 @@ export interface UiChatMessage {
   content: string;
   streaming?: boolean;
   error?: string;
-  providerName?: string;
   model?: string;
 }
 

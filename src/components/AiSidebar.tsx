@@ -185,7 +185,6 @@ export function AiSidebar({ snap, onClose }: AiSidebarProps) {
         role: "assistant",
         content: "",
         streaming: true,
-        providerName: currentProvider?.name,
         model: selectedModel,
       },
     ]);
@@ -489,12 +488,7 @@ export function AiSidebar({ snap, onClose }: AiSidebarProps) {
               style={msg.role === "user" ? { background: "var(--accent-soft)" } : undefined}
             >
               {msg.role === "assistant" && (
-                <div className="mono mb-1 flex items-center gap-1 text-[9px] text-[var(--text-muted)]">
-                  <span>{msg.providerName ?? currentProvider?.name ?? "AI"}</span>
-                  <span aria-hidden="true">·</span>
-                  <span className="truncate">{msg.model || "default"}</span>
-                  {msg.streaming && <span className="animate-pulse">· generating</span>}
-                </div>
+                <div className="mono mb-1 truncate text-[9px] text-[var(--text-muted)]">{msg.model || "default"}</div>
               )}
               {msg.role === "assistant" && !msg.error ? (
                 <div className="max-w-none">{renderMarkdown(msg.content)}</div>
