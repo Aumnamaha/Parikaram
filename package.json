@@ -9,7 +9,8 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "version": "node scripts/sync-version.mjs",
-    "version:sync": "node scripts/sync-version.mjs"
+    "version:sync": "node scripts/sync-version.mjs",
+    "release:check": "node scripts/release-bump.mjs --dry-run"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",

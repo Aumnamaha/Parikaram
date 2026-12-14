@@ -12,7 +12,7 @@
  * node scripts/sync-version.mjs --check # verify versions without writing
  */
 
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 
@@ -20,7 +20,9 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 const paths = {
     package: path.join(root, "package.json"),
+    packageLock: path.join(root, "package-lock.json"),
     cargo: path.join(root, "src-tauri", "Cargo.toml"),
+    cargoLock: path.join(root, "src-tauri", "Cargo.lock"),
     tauri: path.join(root, "src-tauri", "tauri.conf.json"),
 };
 
@@ -96,6 +98,27 @@ if (versionLine.test(tauriSource)) {
     process.exit(1);
 }
 
+if (existsSync(paths.packageLock)) {
+    const lockSource = readFileSync(paths.packageLock, "utf8");
+    const updatedLock = lockSource
+        .replace(/^(\s*"version":\s*)"[^"]+"/m, `$1"${version}"`)
+        .replace(/("":\s*\{\s*\r?\n\s*"name":\s*"parikaram",\s*\r?\n\s*"version":\s*)"[^"]+"/m, `$1"${version}"`);
+    if (updatedLock !== lockSource) {
+        writeFileSync(paths.packageLock, updatedLock, "utf8");
+    }
+}
+
+if (existsSync(paths.cargoLock)) {
+    const cargoLockSource = readFileSync(paths.cargoLock, "utf8");
+    const cargoLockPkg = /(\[\[package\]\]\r?\nname = "parikaram"\r?\nversion = )"[^"]+"/;
+    if (cargoLockPkg.test(cargoLockSource)) {
+        const updatedCargoLock = cargoLockSource.replace(cargoLockPkg, `$1"${version}"`);
+        if (updatedCargoLock !== cargoLockSource) {
+            writeFileSync(paths.cargoLock, updatedCargoLock, "utf8");
+        }
+    }
+}
+
 console.log(
-    `Synced version ${version} across package.json, Cargo.toml and tauri.conf.json`,
+    `Synced version ${version} across package.json, Cargo.toml, tauri.conf.json and lockfiles`,
 );

@@ -6,18 +6,18 @@
 | --- | --- |
 | `main` | Always releasable. Protect it: require CI to pass, block direct pushes, require PR reviews. |
 | `feat/*`, `fix/*` | Short-lived branches; open a PR into `main` to run the fast validation pipeline. |
-| `v*.*.*` tag | Pushing a semver tag (e.g. `v0.1.1`) runs the full cross-platform release and creates a **draft** GitHub Release. |
+| `v*.*.*` tag | Pushing a semver tag (e.g. `v0.1.3`) rebuilds all desktop & mobile installers for that exact version. |
 
-Nightly/canary builds can be wired from successful `main` pushes using the `workflow_dispatch` capable release workflow with a pre-release tag.
+Every push to `main` that modifies application code (`src/**`, `src-tauri/**`, manifests, or release workflows) automatically runs the change-aware release pipeline: it bumps the version from Conventional Commits, syncs all manifests, pushes the `vX.Y.Z` tag, validates TypeScript/Rust/tests, rebuilds all desktop installers + mobile artifacts, and publishes them to GitHub Releases. Docs-only pushes skip installer rebuilds automatically.
 
 ## Workflows
 
 | Workflow | Trigger | What it does |
 | --- | --- | --- |
-| `.github/workflows/ci.yml` | PR to `main`, push to `main` | Frontend types + build; Rust fmt, clippy (`-D warnings`), unit/integration tests. |
-| `.github/workflows/release.yml` | `v*` tag or manual dispatch | Native macOS (arm64 + x86_64), Windows and Linux builds via `tauri-action`; signed updater artifacts, `latest.json`, draft GitHub Release. |
+| `.github/workflows/ci.yml` | PR / push to any branch | Frontend types + build; Rust fmt, clippy (`-D warnings`), unit/integration tests. |
+| `.github/workflows/release.yml` | Push to `main`, `v*` tag, or manual dispatch | Change detection + auto-semver tag bump (`scripts/release-bump.mjs`), verify gate, native macOS (arm64 + x86_64), Windows (`.msi` + `-setup.exe`), and Linux (`.AppImage` + `.deb`) builds via `tauri-action`, plus mobile artifact attachment. |
 | `.github/workflows/audit.yml` | Weekly cron, lockfile changes, manual dispatch | `cargo audit` for Rust CVEs and `npm audit --audit-level=high` for npm vulnerabilities. |
-| `.github/workflows/mobile.yml` | `v*` tag or manual dispatch | Android AAB and iOS IPA validation builds; uploads artifacts (unsigned). |
+| `.github/workflows/mobile.yml` | `v*` tag, `workflow_call` from `release.yml`, or manual dispatch | Android AAB and iOS IPA validation builds; uploads artifacts (unsigned). |
 
 CI deliberately does **not** set `RUSTFLAGS="-Dwarnings"` globally because that would also fail on warnings from third-party crates. Clippy enforces warnings-as-errors for Parikaram itself.
 

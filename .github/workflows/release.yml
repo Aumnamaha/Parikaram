@@ -2,31 +2,213 @@ name: Release Build
 
 on:
   push:
+    branches:
+      - main
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      bump:
+        description: "Version bump strategy (auto inspects commits since last tag)"
+        type: choice
+        default: auto
+        options:
+          - auto
+          - patch
+          - minor
+          - major
+          - none
+      include_mobile:
+        description: "Also build Android AAB & iOS IPA and attach to release"
+        type: boolean
+        default: true
+      draft:
+        description: "Create GitHub Release as draft"
+        type: boolean
+        default: false
+      prerelease:
+        description: "Mark GitHub Release as prerelease"
+        type: boolean
+        default: false
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: write
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
-  publish-tauri:
-    name: Build ${{ matrix.platform }} (${{ matrix.args }})
+  prepare:
+    name: Detect changes & update release tag
+    runs-on: ubuntu-latest
+    outputs:
+      should_release: ${{ steps.plan.outputs.should_release }}
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      target_ref: ${{ steps.plan.outputs.target_ref }}
+      build_desktop: ${{ steps.plan.outputs.build_desktop }}
+      build_mobile: ${{ steps.plan.outputs.build_mobile }}
+      release_notes: ${{ steps.plan.outputs.release_notes }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Compute version, update manifests, and push tag
+        id: plan
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            node scripts/release-bump.mjs --tag="${{ github.ref_name }}" --github-output
+            echo "target_ref=${{ github.sha }}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            BUMP="${{ inputs.bump }}"
+            INCLUDE_MOBILE="${{ inputs.include_mobile }}"
+          else
+            BUMP="auto"
+            INCLUDE_MOBILE="true"
+          fi
+
+          node scripts/release-bump.mjs \
+            --bump="$BUMP" \
+            --include-mobile="$INCLUDE_MOBILE" \
+            --apply \
+            --github-output
+
+          SHOULD_RELEASE="$(grep '^should_release=' "$GITHUB_OUTPUT" | tail -n1 | cut -d= -f2)"
+          TAG="$(grep '^tag=' "$GITHUB_OUTPUT" | tail -n1 | cut -d= -f2)"
+          RESOLVED_BUMP="$(grep '^bump=' "$GITHUB_OUTPUT" | tail -n1 | cut -d= -f2)"
+
+          if [ "$SHOULD_RELEASE" != "true" ]; then
+            echo "No application changes require a release."
+            echo "target_ref=${{ github.sha }}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "$RESOLVED_BUMP" != "none" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+            git add package.json src-tauri/Cargo.toml src-tauri/tauri.conf.json
+            [ -f package-lock.json ] && git add package-lock.json || true
+            [ -f src-tauri/Cargo.lock ] && git add src-tauri/Cargo.lock || true
+
+            if ! git diff --cached --quiet; then
+              git commit -m "chore(release): ${TAG} [skip ci]"
+              git push origin "HEAD:${{ github.ref_name }}"
+            fi
+
+            if ! git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+              git tag -a "$TAG" -m "Parikaram ${TAG}"
+              git push origin "$TAG"
+            fi
+
+            echo "target_ref=${TAG}" >> "$GITHUB_OUTPUT"
+          else
+            if ! git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+              git tag -a "$TAG" -m "Parikaram ${TAG}"
+              git push origin "$TAG"
+              echo "target_ref=${TAG}" >> "$GITHUB_OUTPUT"
+            else
+              echo "target_ref=${{ github.sha }}" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
+  verify:
+    name: Gate (TS, Vite, Rust fmt, Clippy & tests)
+    needs: prepare
+    if: needs.prepare.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.target_ref }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install Linux Tauri & Keyring dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libsecret-1-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+          prefix-key: "release-verify"
+
+      - name: Verify release scripts & version sync
+        run: |
+          node --test scripts/release-bump.test.mjs
+          node scripts/sync-version.mjs --check
+
+      - name: Frontend type-check & build
+        run: |
+          npm ci
+          npm run build
+
+      - name: Rust fmt, clippy & tests
+        working-directory: src-tauri
+        run: |
+          cargo fmt -- --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test -- --test-threads=1
+
+  build-desktop:
+    name: Build ${{ matrix.platform }} (${{ matrix.label }})
+    needs: [prepare, verify]
+    if: needs.prepare.outputs.should_release == 'true' && needs.prepare.outputs.build_desktop == 'true'
     strategy:
       fail-fast: false
       matrix:
         include:
           - platform: macos-latest
+            label: macOS arm64
             args: "--target aarch64-apple-darwin"
+            cache_key: macos-arm64
           - platform: macos-latest
+            label: macOS x86_64
             args: "--target x86_64-apple-darwin"
+            cache_key: macos-x86_64
           - platform: windows-latest
+            label: Windows x64
             args: ""
+            cache_key: windows-x64
           - platform: ubuntu-22.04
+            label: Linux x64
             args: ""
+            cache_key: linux-x64
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.target_ref }}
 
       - uses: actions/setup-node@v4
         with:
@@ -40,6 +222,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: "src-tauri -> target"
+          prefix-key: "release-${{ matrix.cache_key }}"
 
       - name: Install Linux dependencies
         if: matrix.platform == 'ubuntu-22.04'
@@ -55,13 +238,15 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: Build Tauri app
+      - name: Align manifest version with release tag
+        run: node scripts/sync-version.mjs "${{ needs.prepare.outputs.version }}"
+
+      - name: Build Tauri installers & publish release
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # Updater artifact signing is disabled in tauri.conf.json
-          # (bundle.createUpdaterArtifacts = false), so no TAURI_SIGNING_PRIVATE_KEY
-          # is required. Re-enable both together when a signing key is configured.
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           # Code signing & notarization (add these secrets before public distribution):
           # APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           # APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -70,9 +255,38 @@ jobs:
           # APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           # APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         with:
-          tagName: v__VERSION__
-          releaseName: "Parikaram v__VERSION__"
-          releaseBody: "See the assets to download and install this version."
-          releaseDraft: false
-          prerelease: false
+          tagName: ${{ needs.prepare.outputs.tag }}
+          releaseName: "Parikaram ${{ needs.prepare.outputs.tag }}"
+          releaseBody: ${{ needs.prepare.outputs.release_notes }}
+          releaseDraft: ${{ inputs.draft == true }}
+          prerelease: ${{ inputs.prerelease == true }}
           args: ${{ matrix.args }}
+
+  build-mobile:
+    needs: [prepare, verify]
+    if: needs.prepare.outputs.should_release == 'true' && needs.prepare.outputs.build_mobile == 'true'
+    uses: ./.github/workflows/mobile.yml
+    with:
+      ref: ${{ needs.prepare.outputs.target_ref }}
+      version: ${{ needs.prepare.outputs.version }}
+
+  attach-mobile-assets:
+    name: Attach mobile installers to release
+    needs: [prepare, build-desktop, build-mobile]
+    if: always() && needs.prepare.outputs.should_release == 'true' && needs.build-desktop.result == 'success' && needs.build-mobile.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: mobile-artifacts
+
+      - name: Upload mobile packages to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mapfile -t FILES < <(find mobile-artifacts -type f \( -name "*.aab" -o -name "*.apk" -o -name "*.ipa" \))
+          if [ "${#FILES[@]}" -gt 0 ]; then
+            gh release upload "${{ needs.prepare.outputs.tag }}" "${FILES[@]}" --clobber --repo "${{ github.repository }}"
+          else
+            echo "No mobile artifacts found to upload."
+          fi

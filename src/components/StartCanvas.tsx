@@ -19,6 +19,8 @@ import { getFavicon, getHost } from "../lib/url";
 import { isStartUrl } from "../lib/start-page";
 import { ShortcutBadge } from "./ShortcutBadge";
 import { AboutModal, ParikaramLogo } from "./ParikaramLogo";
+import { getDailyWallpaper, onWallpaperUpdated, wallpaperUrl, type WallpaperState } from "../lib/wallpaper";
+import { HAS_TAURI } from "../lib/tauri";
 
 interface StartCanvasProps {
   snap: BrowserSnapshot;
@@ -83,6 +85,42 @@ export function StartCanvas({ snap, blockedCount, onRefresh, isActive = true }: 
   const [sessionSeconds, setSessionSeconds] = useState(0);
   const [heapMb, setHeapMb] = useState(0);
   const [aboutOpen, setAboutOpen] = useState(false);
+
+  // Daily Spotlight wallpaper: one image, refreshed once a day by the backend.
+  // `previous` stays mounted underneath so a refresh cross-fades.
+  const [wallpaper, setWallpaper] = useState<{
+    current: WallpaperState;
+    previous: WallpaperState | null;
+  } | null>(null);
+  const [loadedSrc, setLoadedSrc] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!HAS_TAURI) return;
+    let alive = true;
+
+    const apply = (next: WallpaperState) =>
+      setWallpaper((slot) =>
+        slot && wallpaperUrl(slot.current) === wallpaperUrl(next)
+          ? slot
+          : { current: next, previous: slot?.current ?? null },
+      );
+
+    getDailyWallpaper()
+      .then((state) => {
+        if (alive && state) apply(state);
+      })
+      .catch((err) => console.error("wallpaper: failed to load", err));
+
+    const stop = onWallpaperUpdated((state) => {
+      if (alive) apply(state);
+    });
+
+    return () => {
+      alive = false;
+      stop();
+    };
+  }, []);
+
   const scratchTimerRef = useRef<number | null>(null);
   const scratchValueRef = useRef(scratch);
 
@@ -135,9 +173,36 @@ export function StartCanvas({ snap, blockedCount, onRefresh, isActive = true }: 
     }, 250);
   };
 
+  const wallpaperSrc = wallpaper ? wallpaperUrl(wallpaper.current) : null;
+
   return (
-    <div className="h-full w-full overflow-y-auto">
-      <div className="mx-auto max-w-5xl px-6 py-7">
+    <div className={`relative h-full w-full overflow-hidden ${wallpaper ? "wallpaper-surface" : ""}`}>
+      {/* ── Daily Spotlight wallpaper: full-bleed, cross-fades on refresh ── */}
+      {wallpaper && wallpaperSrc && (
+        <div className="pointer-events-none absolute inset-0" aria-hidden="true">
+          {wallpaper.previous && (
+            <img
+              src={wallpaperUrl(wallpaper.previous)}
+              alt=""
+              className="absolute inset-0 h-full w-full object-cover"
+            />
+          )}
+          <img
+            key={wallpaperSrc}
+            src={wallpaperSrc}
+            alt=""
+            onLoad={() => setLoadedSrc(wallpaperSrc)}
+            className={`absolute inset-0 h-full w-full object-cover transition-opacity duration-700 ${
+              loadedSrc === wallpaperSrc ? "opacity-100" : "opacity-0"
+            }`}
+          />
+          <div className="absolute inset-0 bg-black/35" />
+          <div className="absolute inset-0 bg-gradient-to-b from-black/45 via-black/5 to-black/45" />
+        </div>
+      )}
+
+      <div className="relative h-full w-full overflow-y-auto">
+        <div className="mx-auto max-w-5xl px-6 py-7">
         {/* ── Hero ── */}
         <header className="animate-rise flex flex-wrap items-start justify-between gap-4">
           <div>
@@ -389,7 +454,18 @@ export function StartCanvas({ snap, blockedCount, onRefresh, isActive = true }: 
         </footer>
       </div>
 
-      {aboutOpen && <AboutModal onClose={() => setAboutOpen(false)} />}
+        {aboutOpen && <AboutModal onClose={() => setAboutOpen(false)} />}
+      </div>
+
+      {/* ── Spotlight credit, bottom-right ── */}
+      {wallpaper && (
+        <div className="pointer-events-none absolute bottom-3 right-3 z-10 max-w-[60%] rounded-[12px] border border-white/15 bg-black/35 px-3 py-1.5 text-right backdrop-blur-xl">
+          <div className="truncate text-[11px] font-medium text-white/95">{wallpaper.current.title}</div>
+          {wallpaper.current.copyright && (
+            <div className="mono truncate text-[9px] text-white/60">{wallpaper.current.copyright}</div>
+          )}
+        </div>
+      )}
     </div>
   );
 }

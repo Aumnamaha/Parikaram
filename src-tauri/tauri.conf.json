@@ -25,7 +25,14 @@
             }
         ],
         "security": {
-            "csp": null
+            "csp": null,
+            "assetProtocol": {
+                "enable": true,
+                "scope": [
+                    "$APPDATA/wallpaper/*",
+                    "$APPDATA/wallpaper/**/*"
+                ]
+            }
         }
     },
     "plugins": {

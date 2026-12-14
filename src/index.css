@@ -116,6 +116,23 @@
   --bg-quaternary: rgba(17, 24, 45, 0.07);
 }
 
+/* ── Bing Spotlight wallpaper (start page) ───────────────────────
+   The photo is always behind dark glass, so the start page keeps light
+   text tokens even in the daylight theme. Scoped: nothing else changes. */
+.wallpaper-surface {
+  color-scheme: dark;
+  --glass: rgba(20, 23, 38, 0.5);
+  --glass-static: rgba(13, 15, 23, 0.6);
+  --glass-quiet: rgba(255, 255, 255, 0.07);
+  --glass-hover: rgba(255, 255, 255, 0.12);
+  --stroke: rgba(255, 255, 255, 0.12);
+  --stroke-soft: rgba(255, 255, 255, 0.07);
+  --stroke-strong: rgba(255, 255, 255, 0.2);
+  --text-primary: #eef1fa;
+  --text-secondary: #b6bdcf;
+  --text-muted: #8b93a9;
+}
+
 @layer base {
   html,
   body,

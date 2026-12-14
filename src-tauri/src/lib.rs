@@ -6,6 +6,7 @@ pub mod browser;
 pub mod permissions;
 pub mod request_guard;
 pub mod store;
+pub mod wallpaper;
 
 use serde_json::Value;
 use tauri::Manager;
@@ -153,6 +154,9 @@ pub fn run() {
             #[cfg(desktop)]
             app.manage(browser::DownloadState::default());
 
+            // Daily Spotlight: startup check plus an hourly tick past midnight.
+            wallpaper::spawn_daily_checker(app.handle().clone());
+
             // Tab sleeping is driven by the renderer's 60s sweeper instead of a
             // background thread, so hibernation pauses while the window is
             // unfocused or minimised.
@@ -227,6 +231,8 @@ pub fn run() {
             ai::list_provider_models,
             ai::stream_ai_chat,
             ai::cancel_ai_stream,
+            // Daily Spotlight wallpaper
+            wallpaper::get_daily_wallpaper,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Tauri application");
