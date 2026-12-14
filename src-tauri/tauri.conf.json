@@ -1,6 +1,6 @@
 {
     "productName": "Parikaram",
-    "version": "0.3.2",
+    "version": "0.3.3",
     "identifier": "app.parikaram.desktop",
     "build": {
         "beforeDevCommand": "npm run dev",
