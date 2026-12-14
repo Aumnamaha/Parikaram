@@ -12,7 +12,7 @@ Built on **`Tauri v2 + Rust`** (OS-native webviews: WebView2 on Windows, WKWebVi
 - Trade-offs: no Chrome Web Store extension runtime; ad blocking is page-level/cosmetic + scriptlets via the Brave `adblock` Rust engine rather than full Chromium network-layer interception; desktop-first multi-webview layout.
 - API keys stored via the Rust `keyring` crate: Windows Credential Manager, macOS Keychain, and Linux Secret Service (`libsecret`). Keys never touch localStorage or SQLite.
 - `Dockerfile` / `docker-compose.yml` exist for reproducible Linux builds and CI verification, not end-user desktop GUI browsing.
-- Verified test status: 41 Rust tests — 36 unit + 5 end-to-end integration. 0 failures, 0 warnings.
+- Verified test status: 42 Rust tests — 37 unit + 5 end-to-end integration. 0 failures, 0 warnings.
 
 ## Build Phases - Granular Tracker
 
@@ -37,4 +37,4 @@ Built on **`Tauri v2 + Rust`** (OS-native webviews: WebView2 on Windows, WKWebVi
 
 ### Phase 6: Infinite Spatial Work Mode Canvas & Mobile Packaging
 - [x] 6.1 Pan/zoom spatial Work Canvas with parallel AI agent web cards, tables & code blocks
-- [x] 6.2 End-to-end test suite (41 tests: 36 unit + 5 integration), cross-platform bundle config (Windows/macOS verified; Linux/iOS/Android experimental CI scaffolding), and release build verification
+- [x] 6.2 End-to-end test suite (42 tests: 37 unit + 5 integration), cross-platform bundle config (Windows/macOS verified; Linux/iOS/Android experimental CI scaffolding), and release build verification
