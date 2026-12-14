@@ -17,6 +17,7 @@ import { applyTheme, auraForSpace, readStoredTheme, type ThemeId } from "./lib/t
 import { HAS_TAURI } from "./lib/tauri";
 import { formatShortcut, isModKey } from "./utils/shortcuts";
 import { ShortcutBadge } from "./components/ShortcutBadge";
+import { AboutModal } from "./components/ParikaramLogo";
 
 /* ── DEFAULT_SNAPSHOT: guarantees the UI renders immediately on frame 1,
       never hanging on "Loading..." or "Initializing workspace..." ── */
@@ -56,6 +57,7 @@ function App() {
   const [zenMode, setZenMode] = useState(false);
   const [windowActive, setWindowActive] = useState(true);
   const [shieldPopoverOpen, setShieldPopoverOpen] = useState(false);
+  const [aboutOpen, setAboutOpen] = useState(false);
   const [theme, setTheme] = useState<ThemeId>(readStoredTheme);
 
   // Store state (Phase 3B)
@@ -195,7 +197,7 @@ function App() {
 
   // Single source of truth for whether native child webviews must be hidden.
   // The spatial start canvas is React-only, so it needs the webviews out of the way.
-  const overlayHidden = workMode || commandPaletteOpen || shieldPopoverOpen || startSurface;
+  const overlayHidden = workMode || commandPaletteOpen || shieldPopoverOpen || startSurface || aboutOpen;
   useEffect(() => {
     if (!HAS_TAURI) return;
     invoke("set_overlay_hidden", { hidden: overlayHidden }).catch(console.error);
@@ -212,6 +214,10 @@ function App() {
       const mod = isModKey(e);
 
       if (e.key === "Escape") {
+        if (aboutOpen) {
+          setAboutOpen(false);
+          return;
+        }
         if (commandPaletteOpen) {
           setCommandPaletteOpen(false);
           return;
@@ -252,6 +258,10 @@ function App() {
 
       if (e.shiftKey) {
         switch (e.key.toLowerCase()) {
+          case "a":
+            e.preventDefault();
+            setAboutOpen((p) => !p);
+            return;
           case "w":
             e.preventDefault();
             setWorkMode((p) => !p);
@@ -303,6 +313,7 @@ function App() {
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
   }, [
+    aboutOpen,
     commandPaletteOpen,
     shieldPopoverOpen,
     drawerOpen,
@@ -426,6 +437,8 @@ function App() {
           <ShortcutBadge keys={["Mod", "\\"]} />
         </button>
       )}
+
+      {aboutOpen && <AboutModal onClose={() => setAboutOpen(false)} />}
 
       {commandPaletteOpen && (
         <CommandPalette
