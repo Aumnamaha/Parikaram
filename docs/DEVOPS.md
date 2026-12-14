@@ -64,7 +64,7 @@ If you later regenerate the key with a password, also add:
 TAURI_SIGNING_PRIVATE_KEY_PASSWORD
 ```
 
-`tauri-action` writes `latest.json` only when the bundle creates updater artifacts. `bundle.createUpdaterArtifacts` is `false` in `src-tauri/tauri.conf.json`, so the app's update endpoint gets no file until you set it to `true` and add the secret above:
+`bundle.createUpdaterArtifacts` is `true` in `src-tauri/tauri.conf.json`, so `tauri-action` writes `latest.json` next to the installers. The app reads that file from:
 
 ```text
 https://github.com/Aumnamaha/Parikaram/releases/latest/download/latest.json
