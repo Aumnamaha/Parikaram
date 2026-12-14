@@ -1,8 +1,18 @@
 # Parikaram
 
-Spatial AI work environment with native multi-WebView browser.
+A lightweight desktop browser and infinite spatial AI research canvas built with Rust, Tauri v2, and OS-native webviews.
 
-Built on **`Tauri v2 + Rust`** (WKWebView / WebView2, mobile-ready iOS/Android), **`React 19 + TypeScript 5`, **`Tailwind CSS v4`.
+Built on **`Tauri v2 + Rust`** (OS-native webviews: WebView2 on Windows, WKWebView on macOS), **`React 19 + TypeScript 5`**, **`Tailwind CSS v4`**.
+
+**Platform status:** Desktop-first — Windows 10/11 and macOS are the primary, device-tested targets. Linux packages and the iOS/Android Tauri targets are experimental / CI-verified scaffolding rather than device-tested mobile UIs.
+
+## Architecture & Trade-offs
+
+- OS-native webviews via Tauri v2 keep the release binary at ~18.5 MB with low idle memory, instead of bundling Chromium.
+- Trade-offs: no Chrome Web Store extension runtime; ad blocking is page-level/cosmetic + scriptlets via the Brave `adblock` Rust engine rather than full Chromium network-layer interception; desktop-first multi-webview layout.
+- API keys stored via the Rust `keyring` crate: Windows Credential Manager, macOS Keychain, and Linux Secret Service (`libsecret`). Keys never touch localStorage or SQLite.
+- `Dockerfile` / `docker-compose.yml` exist for reproducible Linux builds and CI verification, not end-user desktop GUI browsing.
+- Verified test status: 41 Rust tests — 36 unit + 5 end-to-end integration. 0 failures, 0 warnings.
 
 ## Build Phases - Granular Tracker
 
@@ -27,4 +37,4 @@ Built on **`Tauri v2 + Rust`** (WKWebView / WebView2, mobile-ready iOS/Android),
 
 ### Phase 6: Infinite Spatial Work Mode Canvas & Mobile Packaging
 - [x] 6.1 Pan/zoom spatial Work Canvas with parallel AI agent web cards, tables & code blocks
-- [x] 6.2 End-to-end test suite (35 tests), cross-platform bundle config (Windows/macOS/iOS/Android), and release build verification
+- [x] 6.2 End-to-end test suite (41 tests: 36 unit + 5 integration), cross-platform bundle config (Windows/macOS verified; Linux/iOS/Android experimental CI scaffolding), and release build verification
