@@ -230,6 +230,105 @@ fn is_auth_popup_url(url: &tauri::Url) -> bool {
         || host == "login.microsoftonline.com"
 }
 
+/// True when a navigation target is a Google multi-account auth URL that a
+/// sandboxed `ogs.google.com` subframe cannot render usefully. Parikaram
+/// escapes these to the top-level frame (`SetCancel(true)` +
+/// `ICoreWebView2::Navigate`), mirroring YouTube's same-tab
+/// `AddSession` / `AccountChooser` flow that works 100% natively.
+fn is_google_auth_frame_escape_url(url: &str) -> bool {
+    let Ok(parsed) = tauri::Url::parse(url) else {
+        return false;
+    };
+    if parsed.scheme() != "https" && parsed.scheme() != "http" {
+        return false;
+    }
+    let host = parsed
+        .host_str()
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if host != "accounts.google.com" {
+        return false;
+    }
+    let path = parsed.path();
+    [
+        "/AddSession",
+        "/AccountChooser",
+        "/ServiceLogin",
+        "/signin",
+        "/o/oauth2",
+    ]
+    .iter()
+    .any(|prefix| path.starts_with(prefix))
+}
+
+/// Rewrites the Google multi-login slot segment (`/u/<n>/`) of `url` to
+/// `slot`, inserting `/u/<slot>/` after the app segment when the URL has no
+/// slot yet - the same same-tab account switch YouTube performs via its
+/// top-level `/u/<n>/` links. Only http(s) `*.google.com` URLs are accepted;
+/// everything else (including out-of-range slots) is rejected.
+pub fn rewrite_google_account_slot_url(url: &str, slot: usize) -> Option<String> {
+    if slot > 9 {
+        return None;
+    }
+    let mut parsed = tauri::Url::parse(url).ok()?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if host != "google.com" && !host.ends_with(".google.com") {
+        return None;
+    }
+    let path = parsed.path();
+    let trailing = path.ends_with('/');
+    let mut segments: Vec<String> = path
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .map(str::to_string)
+        .collect();
+    let mut replaced = false;
+    for i in 0..segments.len().saturating_sub(1) {
+        if segments[i] == "u"
+            && !segments[i + 1].is_empty()
+            && segments[i + 1].chars().all(|c| c.is_ascii_digit())
+        {
+            segments[i + 1] = slot.to_string();
+            replaced = true;
+            break;
+        }
+    }
+    if !replaced {
+        const KNOWN_APP_SEGMENTS: [&str; 9] = [
+            "mail", "drive", "docs", "sheets", "slides", "calendar", "keep", "meet", "photos",
+        ];
+        let prefix = if host == "mail.google.com" {
+            "mail"
+        } else if host == "drive.google.com" {
+            "drive"
+        } else {
+            ""
+        };
+        let app = segments
+            .first()
+            .filter(|first| KNOWN_APP_SEGMENTS.contains(&first.as_str()))
+            .cloned()
+            .unwrap_or_else(|| prefix.to_string());
+        let mut inserted: Vec<String> = Vec::new();
+        if !app.is_empty() {
+            inserted.push(app);
+        }
+        inserted.push("u".to_string());
+        inserted.push(slot.to_string());
+        inserted.extend(segments);
+        segments = inserted;
+    }
+    let mut new_path = format!("/{}", segments.join("/"));
+    if trailing && !new_path.ends_with('/') {
+        new_path.push('/');
+    }
+    parsed.set_path(&new_path);
+    Some(parsed.as_str().to_string())
+}
+
 /// Pure routing policy behind both `.on_new_window` closures. WebView2
 /// `NewWindowRequested` popups are NEVER `Allow`ed: Parikaram's webviews are
 /// child controls without a browser-chrome popup shell, so an unhandled
@@ -1962,6 +2061,91 @@ fn install_web_message_bridge(app: &AppHandle, webview: &tauri::Webview) {
 #[cfg(not(windows))]
 fn install_web_message_bridge(_app: &AppHandle, _webview: &tauri::Webview) {}
 
+/// Windows-only subframe auth escape: Gmail/Drive embed the One-Bar switcher
+/// inside a hardened cross-origin `ogs.google.com` iframe whose sandbox/CSP
+/// strips popups, so when that subframe navigates to
+/// `accounts.google.com/AddSession` / `AccountChooser` / `ServiceLogin` /
+/// `signin` / `/o/oauth2`, the trapped subframe navigation is cancelled and
+/// the TOP-LEVEL webview navigates to the same URL in the same tab - exactly
+/// the mechanism that makes YouTube multi-account switching work natively.
+/// Once the top-level frame is already on `accounts.google.com` (mid auth
+/// flow), every redirect stays native.
+#[cfg(windows)]
+fn install_frame_auth_escape(webview: &tauri::Webview) {
+    use webview2_com::{
+        pwstr_from_str, take_pwstr,
+        Microsoft::Web::WebView2::Win32::{
+            ICoreWebView2, ICoreWebView2NavigationStartingEventArgs,
+        },
+        NavigationStartingEventHandler,
+    };
+    use windows::core::PWSTR;
+
+    let _ = webview.with_webview(move |platform| {
+        // SAFETY: `with_webview` runs on the UI thread that created these COM
+        // objects, which is the only thread allowed to touch them.
+        unsafe {
+            let Ok(core) = platform.controller().CoreWebView2() else {
+                return;
+            };
+            // `add_FrameNavigationStarting` fires for EVERY frame's
+            // navigations (top-level included) and takes the plain
+            // `ICoreWebView2NavigationStartingEventHandler`; the sender frame
+            // is unused, so the standard NavigationStartingEventHandler fits.
+            // The COM wrapper is `Clone` (adds a ref to the same object), so
+            // hand the closure its own handle and keep `core` for the attach
+            // call below.
+            let core_for_handler = core.clone();
+            let handler = NavigationStartingEventHandler::create(Box::new(
+                move |_sender: Option<ICoreWebView2>,
+                      args: Option<ICoreWebView2NavigationStartingEventArgs>| {
+                    let Some(args) = args else {
+                        return Ok(());
+                    };
+                    let mut uri = PWSTR::null();
+                    if args.Uri(&mut uri).is_err() {
+                        return Ok(());
+                    }
+                    let uri_string = take_pwstr(uri);
+                    if !is_google_auth_frame_escape_url(&uri_string) {
+                        return Ok(());
+                    }
+                    let mut source = PWSTR::null();
+                    let current = if core_for_handler.Source(&mut source).is_ok() {
+                        take_pwstr(source)
+                    } else {
+                        String::new()
+                    };
+                    let top_level_on_auth_host = tauri::Url::parse(current.trim())
+                        .ok()
+                        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+                        .as_deref()
+                        == Some("accounts.google.com");
+                    if top_level_on_auth_host {
+                        return Ok(());
+                    }
+                    eprintln!(
+                        "[frame-nav] escaping trapped auth navigation to top-level: {uri_string}"
+                    );
+                    let _ = args.SetCancel(true);
+                    let target = pwstr_from_str(&uri_string);
+                    if let Err(error) = core_for_handler.Navigate(target) {
+                        eprintln!("[frame-nav] top-level Navigate failed: {error}");
+                    }
+                    Ok(())
+                },
+            ));
+            let mut token = 0i64;
+            if let Err(error) = core.add_FrameNavigationStarting(&handler, &mut token) {
+                eprintln!("[frame-nav] failed to attach FrameNavigationStarting handler: {error}");
+            }
+        }
+    });
+}
+
+#[cfg(not(windows))]
+fn install_frame_auth_escape(_webview: &tauri::Webview) {}
+
 #[cfg(desktop)]
 pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
     use tauri::webview::WebviewBuilder;
@@ -2191,6 +2375,9 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
                         // the injected scripts from ANY frame, including
                         // sandboxed switcher iframes.
                         install_web_message_bridge(app, &webview);
+                        // Trapped `ogs.google.com` subframe auth navigations
+                        // escape to the top-level frame (YouTube same-tab flow).
+                        install_frame_auth_escape(&webview);
                     }
                     Err(e) => eprintln!("Failed to add primary child webview {}: {}", label, e),
                 }
@@ -2321,6 +2508,9 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
                             // Same WebView2 web-message bridge as the primary
                             // pane.
                             install_web_message_bridge(app, &webview);
+                            // Same trapped-subframe auth escape as the primary
+                            // pane.
+                            install_frame_auth_escape(&webview);
                         }
                         Err(e) => {
                             eprintln!("Failed to add split child webview tab-{}: {}", sid, e)
@@ -3753,6 +3943,86 @@ mod tests {
                 extract_parikaram_open_tab_url(payload),
                 None,
                 "must reject: {payload}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_rewrite_google_account_slot_url() {
+        // An existing /u/<n> slot is replaced in place (YouTube-style
+        // instant same-tab switch), preserving path, query and fragment.
+        assert_eq!(
+            rewrite_google_account_slot_url("https://mail.google.com/mail/u/0/#inbox", 1)
+                .as_deref(),
+            Some("https://mail.google.com/mail/u/1/#inbox")
+        );
+        assert_eq!(
+            rewrite_google_account_slot_url("https://drive.google.com/drive/u/0/my-drive", 2)
+                .as_deref(),
+            Some("https://drive.google.com/drive/u/2/my-drive")
+        );
+        // With no slot in the path yet, /u/<slot>/ is inserted cleanly after
+        // the app segment (mail/drive get their app prefix, others get /u/<n>/).
+        assert_eq!(
+            rewrite_google_account_slot_url("https://mail.google.com/", 3).as_deref(),
+            Some("https://mail.google.com/mail/u/3/")
+        );
+        assert_eq!(
+            rewrite_google_account_slot_url("https://drive.google.com/", 0).as_deref(),
+            Some("https://drive.google.com/drive/u/0/")
+        );
+        assert_eq!(
+            rewrite_google_account_slot_url("https://calendar.google.com/", 0).as_deref(),
+            Some("https://calendar.google.com/u/0/")
+        );
+        // Query strings survive the rewrite.
+        assert_eq!(
+            rewrite_google_account_slot_url("https://mail.google.com/mail/u/0/?hl=en", 2)
+                .as_deref(),
+            Some("https://mail.google.com/mail/u/2/?hl=en")
+        );
+        // Non-Google hosts, non-http(s) schemes and out-of-range slots reject.
+        assert_eq!(
+            rewrite_google_account_slot_url("https://example.com/mail/u/0/", 1),
+            None
+        );
+        assert_eq!(
+            rewrite_google_account_slot_url("javascript:alert(1)", 1),
+            None
+        );
+        assert_eq!(
+            rewrite_google_account_slot_url("https://mail.google.com/mail/u/0/", 10),
+            None
+        );
+    }
+
+    #[test]
+    fn test_is_google_auth_frame_escape_url() {
+        // Every Google multi-account auth path on accounts.google.com is
+        // escaped from trapped subframes to the top-level frame.
+        for url in [
+            "https://accounts.google.com/AddSession?continue=https%3A%2F%2Fmail.google.com",
+            "https://accounts.google.com/AccountChooser?continue=x",
+            "https://accounts.google.com/ServiceLogin?continue=x",
+            "https://accounts.google.com/signin/v2/identifier",
+            "https://accounts.google.com/o/oauth2/auth?client_id=x",
+        ] {
+            assert!(
+                is_google_auth_frame_escape_url(url),
+                "must escape to top-level: {url}"
+            );
+        }
+        // Everything else stays native.
+        for url in [
+            "https://mail.google.com/mail/u/0/#inbox",
+            "https://ogs.google.com/u/0/widget/account",
+            "https://myaccount.google.com/",
+            "https://example.com/AddSession",
+            "javascript:alert(1)",
+        ] {
+            assert!(
+                !is_google_auth_frame_escape_url(url),
+                "must NOT escape: {url}"
             );
         }
     }

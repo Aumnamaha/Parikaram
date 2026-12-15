@@ -90,6 +90,9 @@ function App() {
   // overlay-hidden coordination: while it is open the native child webviews
   // are hidden, letting the shell's outside-click backdrop catch every click.
   const [extensionsPopoverOpen, setExtensionsPopoverOpen] = useState(false);
+  // Google account-switcher popover (TopBar): lives here so it joins the
+  // overlay-hidden coordination while open, exactly like the Shields popover.
+  const [accountsPopoverOpen, setAccountsPopoverOpen] = useState(false);
   const [aboutOpen, setAboutOpen] = useState(false);
   const [theme, setTheme] = useState<ThemeId>(readStoredTheme);
 
@@ -488,7 +491,7 @@ function App() {
 
   // Single source of truth for whether native child webviews must be hidden.
   // The spatial start canvas is React-only, so it needs the webviews out of the way.
-  const overlayHidden = workMode || commandPaletteOpen || shieldPopoverOpen || downloadsOpen || extensionsPopoverOpen || startSurface || aboutOpen;
+  const overlayHidden = workMode || commandPaletteOpen || shieldPopoverOpen || downloadsOpen || extensionsPopoverOpen || accountsPopoverOpen || startSurface || aboutOpen;
   // Native fullscreen hides all browser chrome; Zen mode hides it too but
   // keeps the windowed frame.
   const chromeHidden = zenMode || isFullscreen;
@@ -707,6 +710,8 @@ function App() {
             onDownloadsRefresh={refreshDownloads}
             extensionsOpen={extensionsPopoverOpen}
             onExtensionsPopoverToggle={setExtensionsPopoverOpen}
+            accountsOpen={accountsPopoverOpen}
+            onAccountsPopoverToggle={setAccountsPopoverOpen}
           />
         )}
 
