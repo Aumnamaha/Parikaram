@@ -207,12 +207,17 @@ pub fn is_openable_tab_url(url: &str) -> bool {
     trimmed.starts_with("http://") || trimmed.starts_with("https://")
 }
 
-/// Auth/sign-in popups need a real window with opener semantics (Google account
-/// chooser, OAuth flows). Converting them to tabs breaks `window.open` callers.
+/// Auth/sign-in popup hosts (Google account chooser, One-Bar switcher,
+/// OAuth flows). Parikaram never detaches these into native popups: child
+/// webviews have no browser popup shell, so `NewWindowResponse::Allow`
+/// would orphan the flow. The predicate now drives diagnostics and the
+/// iframe-escape policy only - every such URL is routed to a visible
+/// foreground tab sharing the profile cookie jar (see `decide_new_window`).
 fn is_auth_popup_url(url: &tauri::Url) -> bool {
     let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
     let path = url.path().to_ascii_lowercase();
     host == "accounts.google.com"
+        || host == "ogs.google.com"
         || host == "accounts.youtube.com"
         || host == "consent.google.com"
         || host == "myaccount.google.com"
@@ -223,6 +228,29 @@ fn is_auth_popup_url(url: &tauri::Url) -> bool {
         || host == "appleid.apple.com"
         || (host == "github.com" && path.starts_with("/login/oauth"))
         || host == "login.microsoftonline.com"
+}
+
+/// Pure routing policy behind both `.on_new_window` closures. WebView2
+/// `NewWindowRequested` popups are NEVER `Allow`ed: Parikaram's webviews are
+/// child controls without a browser-chrome popup shell, so an unhandled
+/// popup orphans the Google `AddSession` / `AccountChooser` flow invisibly.
+/// Real http(s) URLs - auth popups included - become foreground Parikaram
+/// tabs sharing the profile `data_directory` cookie jar; non-web payloads
+/// (`about:blank`, `javascript:`, `data:`) are dropped.
+#[derive(Debug, PartialEq, Eq)]
+enum NewWindowDecision {
+    /// Open as a visible foreground Parikaram tab (`Deny` the native popup).
+    ForegroundTab,
+    /// Drop the popup entirely (`Deny`; nothing openable to show).
+    Drop,
+}
+
+fn decide_new_window(url: &str) -> NewWindowDecision {
+    if is_openable_tab_url(url) {
+        NewWindowDecision::ForegroundTab
+    } else {
+        NewWindowDecision::Drop
+    }
 }
 
 /// Disables WebView2 Tracking Prevention on a freshly created child
@@ -1313,36 +1341,96 @@ const SHORTS_SPACEBAR_INIT_SCRIPT: &str = r##"
 /// account" targets (`accounts.google.com/AddSession`, `AccountChooser`,
 /// `ServiceLogin`, â€¦) inside hidden iframes: no `NewWindowRequested` ever
 /// fires for them, so the sign-in UI is invisible and multi-account login
-/// silently fails. This script re-requests such auth URLs via `window.open`
-/// from inside the iframe, so Parikaram's new-window router opens them as
-/// foreground tabs sharing the profile cookie jar (`window.opener` and the
-/// Google session cookies stay intact).
+/// silently fails. Three escape layers:
+/// 1. an iframe that itself navigated to an `accounts.google.com` auth URL
+///    re-requests it via `window.open`, so the new-window router promotes
+///    it to a visible foreground tab;
+/// 2. inside `ogs.google.com` switcher frames, `window.open` is wrapped so
+///    auth URLs are re-issued as plain `window.open` calls (routed through
+///    `on_new_window` -> foreground tab) instead of failing silently;
+/// 3. `<form target="_blank">` submits aimed at `accounts.google.com` are
+///    retargeted to `_top` so `AddSession` / `AccountChooser` navigate
+///    visibly. Every tab shares the profile `data_directory` cookie jar and
+///    runs with Tracking Prevention `NONE`, so the multi-login cookies
+///    (`ACCOUNT_CHOOSER`, `SID`, `OSID`, `LSID`) stay intact.
 const AUTH_IFRAME_ESCAPE_INIT_SCRIPT: &str = r##"
 (() => {
   if (window.__parikaramAuthEscape) return;
   window.__parikaramAuthEscape = true;
   // Only embedded frames matter; top-level pages are already visible.
   if (window === window.top) return;
+  const AUTH_PATH = /\/(AddSession|AccountChooser|ServiceLogin|InteractiveLogin|SignOutOptions|Logout|o\/oauth2\/|signin\/v2)/i;
+  const isAuthUrl = (raw) => {
+    try {
+      const u = new URL(String(raw), window.location.href);
+      return /(^|\.)accounts\.google\.com$/i.test(u.hostname) && AUTH_PATH.test(u.pathname);
+    } catch (_) {
+      return false;
+    }
+  };
   let href = "";
   try {
     href = window.location.href;
   } catch (_) {
     return;
   }
-  // Only Google multi-account auth/session URLs are escaped.
-  if (!/^https:\/\/accounts\.google\.com\//i.test(href)) return;
-  if (!/\/(AddSession|AccountChooser|ServiceLogin|InteractiveLogin|SignOutOptions|Logout|o\/oauth2\/|signin\/v2)/i.test(href)) return;
-  // One-shot per frame session: a reload of the iframe after the escape
-  // must not re-open the flow.
+  // 1) This iframe itself navigated to a Google multi-account auth URL
+  // (clicking "Sign in" navigates the hidden switcher iframe to
+  // AddSession): re-request it via window.open so WebView2's
+  // NewWindowRequested router opens it as a visible foreground Parikaram
+  // tab instead of trapping the login form inside the tiny iframe.
+  if (isAuthUrl(href)) {
+    // One-shot per frame session: a reload of the iframe after the escape
+    // must not re-open the flow.
+    try {
+      if (window.sessionStorage.getItem("__parikaramAuthEscaped")) return;
+      window.sessionStorage.setItem("__parikaramAuthEscaped", "1");
+    } catch (_) {}
+    // Cross-origin window.open is permitted; WebView2 routes it to
+    // NewWindowRequested, which Parikaram turns into a foreground tab.
+    try {
+      window.open(href, "_blank");
+    } catch (_) {}
+    return;
+  }
+  // 2) Google One-Bar account switcher iframe (ogs.google.com): wrap
+  // window.open so any auth URL the switcher opens (AddSession /
+  // AccountChooser / ServiceLogin) is re-issued as a plain window.open,
+  // which on_new_window promotes to a foreground tab sharing the profile
+  // cookie jar instead of failing silently inside the cross-origin frame.
+  let onSwitcher = false;
   try {
-    if (window.sessionStorage.getItem("__parikaramAuthEscaped")) return;
-    window.sessionStorage.setItem("__parikaramAuthEscaped", "1");
+    onSwitcher = /(^|\.)ogs\.google\.com$/i.test(window.location.hostname);
   } catch (_) {}
-  // Cross-origin window.open is permitted; WebView2 routes it to
-  // NewWindowRequested, which Parikaram turns into a foreground tab.
+  if (!onSwitcher) return;
+  const nativeOpen = window.open.bind(window);
   try {
-    window.open(href, "_blank");
+    window.open = function () {
+      const raw = arguments.length > 0 ? arguments[0] : null;
+      if (raw != null && isAuthUrl(raw)) {
+        nativeOpen(String(raw), "_blank");
+        return null;
+      }
+      return nativeOpen.apply(window, arguments);
+    };
   } catch (_) {}
+  // 3) <form target="_blank"> submits aimed at accounts.google.com would
+  // spawn an invisible popup; retarget them to _top so Google's
+  // AddSession / AccountChooser form submission navigates visibly.
+  document.addEventListener(
+    "submit",
+    (event) => {
+      const form = event.target;
+      if (!form || typeof form.getAttribute !== "function") return;
+      if (String(form.getAttribute("target") || "").toLowerCase() !== "_blank") return;
+      if (isAuthUrl(form.getAttribute("action") || form.action || "")) {
+        try {
+          form.target = "_top";
+        } catch (_) {}
+      }
+    },
+    true,
+  );
 })();"##;
 
 /// Enables WebView2's native swipe navigation (`ICoreWebView2Settings6` on
@@ -1606,26 +1694,31 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
                     })
                     // Popups (target="_blank", window.open, Ctrl/middle click)
                     // become Parikaram tabs instead of unmanaged windows.
-                    // Auth/OAuth popups keep native window semantics so Google sign-in
-                    // account-chooser flows (which rely on window.opener) work.
+                    // Auth/OAuth popups route to a foreground tab too: child
+                    // webviews have no browser-chrome popup shell, so an
+                    // unhandled (`Allow`) NewWindowRequested would orphan the
+                    // login flow invisibly.
                     .on_new_window({
                         let handle = app.clone();
                         move |url: tauri::Url, _features: tauri::webview::NewWindowFeatures| {
-                            // EVERY new-window URL â€” including Google `AddSession` /
-                            // `AccountChooser` multi-account auth popups â€” becomes a
-                            // foreground Parikaram tab. Parikaram's webviews are child
-                            // controls without a browser-chrome popup shell, so an
-                            // unhandled (`Allow`) NewWindowRequested would orphan the
-                            // flow; a foreground tab shares the exact same profile
+                            // EVERY new-window URL - including Google `AddSession` /
+                            // `AccountChooser` multi-account auth popups - becomes a
+                            // foreground Parikaram tab (see `decide_new_window`):
+                            // an unhandled (`Allow`) NewWindowRequested would orphan
+                            // the flow because Parikaram's webviews are child
+                            // controls without a browser-chrome popup shell. A
+                            // foreground tab shares the exact same profile
                             // `data_directory`, so the auth flow updates the shared
                             // Google session cookies and Gmail/Drive refresh cleanly.
                             // Deferred dispatch (see `schedule_open_url_in_new_tab`):
                             // this fires inside WebView2's NewWindowRequested COM
                             // callback on the STA UI thread.
                             if is_auth_popup_url(&url) {
-                                return tauri::webview::NewWindowResponse::Allow;
+                                eprintln!("[auth] routing auth popup to foreground tab: {url}");
                             }
-                            schedule_open_url_in_new_tab(&handle, url.to_string());
+                            if decide_new_window(url.as_str()) == NewWindowDecision::ForegroundTab {
+                                schedule_open_url_in_new_tab(&handle, url.to_string());
+                            }
                             tauri::webview::NewWindowResponse::Deny
                         }
                     });
@@ -1732,20 +1825,27 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
                     })
                     // Popups (target="_blank", window.open, Ctrl/middle click)
                     // become Parikaram tabs instead of unmanaged windows.
-                    // Auth/OAuth popups keep native window semantics so Google sign-in
-                    // account-chooser flows (which rely on window.opener) work.
+                    // Auth/OAuth popups route to a foreground tab too: child
+                    // webviews have no browser-chrome popup shell, so an
+                    // unhandled (`Allow`) NewWindowRequested would orphan the
+                    // login flow invisibly.
                     .on_new_window({
                         let handle = app.clone();
                         move |url: tauri::Url, _features: tauri::webview::NewWindowFeatures| {
-                            // Deferred dispatch (see `schedule_open_url_in_new_tab`):
-                            // this fires inside WebView2's NewWindowRequested COM
-                            // callback on the STA UI thread.
-                            // Auth/OAuth popups keep native window semantics (window.opener)
-                            // so Google account chooser / add-account flows work.
+                            // Same policy as the primary pane: every new-window
+                            // URL - Google `AddSession` / `AccountChooser`
+                            // popups included - becomes a foreground Parikaram
+                            // tab (see `decide_new_window`); `Allow` would
+                            // orphan the flow. Deferred dispatch (see
+                            // `schedule_open_url_in_new_tab`): this fires
+                            // inside WebView2's NewWindowRequested COM callback
+                            // on the STA UI thread.
                             if is_auth_popup_url(&url) {
-                                return tauri::webview::NewWindowResponse::Allow;
+                                eprintln!("[auth] routing auth popup to foreground tab: {url}");
                             }
-                            schedule_open_url_in_new_tab(&handle, url.to_string());
+                            if decide_new_window(url.as_str()) == NewWindowDecision::ForegroundTab {
+                                schedule_open_url_in_new_tab(&handle, url.to_string());
+                            }
                             tauri::webview::NewWindowResponse::Deny
                         }
                     });
@@ -2826,6 +2926,68 @@ mod tests {
         assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("window.open(href"));
         // One-shot guard prevents reload loops.
         assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("__parikaramAuthEscaped"));
+        // The One-Bar account switcher iframe host must be covered too.
+        assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("ogs\\.google\\.com"));
+        // window.open inside switcher frames is wrapped and re-routed.
+        assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("window.open = function"));
+        // <form target="_blank"> submits aimed at accounts.google.com are
+        // retargeted to _top so AddSession / AccountChooser navigate visibly.
+        assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("form.target = \"_top\""));
+    }
+
+    #[test]
+    fn test_is_auth_popup_url_matches_google_switcher_hosts() {
+        // Every Google multi-account sign-in host (including the One-Bar
+        // switcher iframe host `ogs.google.com`) is recognised as an auth
+        // popup URL for diagnostics and the iframe-escape policy.
+        for url in [
+            "https://accounts.google.com/AddSession?continue=https%3A%2F%2Fmail.google.com",
+            "https://accounts.google.com/AccountChooser",
+            "https://ogs.google.com/u/0/widget/app",
+            "https://myaccount.google.com/",
+            "https://consent.google.com/save",
+            "https://accounts.youtube.com/AccountChooser",
+            "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
+        ] {
+            let parsed = tauri::Url::parse(url).expect("valid url");
+            assert!(is_auth_popup_url(&parsed), "must be auth popup: {url}");
+        }
+        for url in ["https://www.youtube.com/", "https://example.com/AddSession"] {
+            let parsed = tauri::Url::parse(url).expect("valid url");
+            assert!(!is_auth_popup_url(&parsed), "must not be auth popup: {url}");
+        }
+    }
+
+    #[test]
+    fn test_new_window_decision_never_allows_auth_popups() {
+        // WebView2 `NewWindowRequested` popups must NEVER be `Allow`ed:
+        // Parikaram's child webviews have no browser-chrome popup shell, so
+        // an unhandled popup orphans the Google `AddSession` /
+        // `AccountChooser` flow invisibly. Real http(s) URLs - auth popups
+        // included - become foreground Parikaram tabs; non-web payloads drop.
+        for url in [
+            "https://accounts.google.com/AddSession?continue=https%3A%2F%2Fmail.google.com",
+            "https://accounts.google.com/AccountChooser",
+            "https://accounts.google.com/ServiceLogin?hl=en",
+            "https://accounts.google.com/signin/v2/identifier",
+            "https://accounts.google.com/o/oauth2/auth?client_id=123",
+            "https://ogs.google.com/u/0/widget/app",
+        ] {
+            assert_eq!(
+                decide_new_window(url),
+                NewWindowDecision::ForegroundTab,
+                "must route to foreground tab: {url}"
+            );
+        }
+        assert_eq!(decide_new_window("about:blank"), NewWindowDecision::Drop);
+        assert_eq!(
+            decide_new_window("javascript:void(0)"),
+            NewWindowDecision::Drop
+        );
+        assert_eq!(
+            decide_new_window("data:text/html,x"),
+            NewWindowDecision::Drop
+        );
     }
 
     #[cfg(desktop)]
