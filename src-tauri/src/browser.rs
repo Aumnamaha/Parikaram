@@ -1976,7 +1976,7 @@ pub async fn get_history_state(app: AppHandle, tab_id: String) -> Result<History
         }
     }
     #[cfg(not(windows))]
-    let _ = &app;
+    let _ = (&app, &tab_id);
     Ok(HistoryState::default())
 }
 
