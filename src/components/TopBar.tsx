@@ -26,7 +26,7 @@ import {
 } from "lucide-react";
 import type { BrowserSnapshot, HistoryChangedPayload, HistoryState, SplitOrientation } from "../types/browser";
 import { HAS_TAURI } from "../lib/tauri";
-import type { ShieldStatus, DownloadRecord } from "../types/store";
+import type { ShieldStatus, DownloadRecord, DownloadProgressPayload } from "../types/store";
 import { DownloadsPopover } from "./DownloadsPopover";
 import type { DragRegionStyle } from "../types/style";
 import { getHost } from "../lib/url";
@@ -58,6 +58,8 @@ interface TopBarProps {
   downloadsOpen?: boolean;
   onDownloadsPopoverToggle?: (open: boolean) => void;
   onDownloadsRefresh?: () => void;
+  /** Latest live WebView2 download progress (ring animation + popover bar). */
+  downloadProgress?: DownloadProgressPayload | null;
   extensionsOpen?: boolean;
   onExtensionsPopoverToggle?: (open: boolean) => void;
   /** Native Google account-switcher popover (same-tab /u/<n>/ switching). */
@@ -190,6 +192,7 @@ export function TopBar({
   downloadsOpen = false,
   onDownloadsPopoverToggle,
   onDownloadsRefresh,
+  downloadProgress = null,
   extensionsOpen = false,
   onExtensionsPopoverToggle,
   accountsOpen = false,
@@ -213,6 +216,15 @@ export function TopBar({
   // YouTube/Shorts); `null` fields mean "unknown" and keep buttons enabled.
   const [historyState, setHistoryState] = useState<HistoryState | null>(null);
   const activeDownloads = downloads.filter((download) => download.status === "in_progress").length;
+  // Live native DownloadOperation progress drives the button ring; the
+  // completed phase keeps a brief green bounce before App clears it.
+  const liveDownload =
+    downloadProgress &&
+    (downloadProgress.phase === "started" || downloadProgress.phase === "progress")
+      ? downloadProgress
+      : null;
+  const justCompletedDownload =
+    downloadProgress && downloadProgress.phase === "completed" ? downloadProgress : null;
 
   const activeTab = snap?.tabs.find((t) => t.id === snap?.active_tab_id) ?? null;
   const activeUrl = activeTab?.url ?? "";
@@ -841,21 +853,78 @@ export function TopBar({
             onClick={() => onDownloadsPopoverToggle?.(!downloadsOpen)}
             aria-expanded={downloadsOpen}
             aria-haspopup="dialog"
-            aria-label={activeDownloads > 0 ? `Downloads, ${activeDownloads} active` : "Downloads"}
-            title={activeDownloads > 0 ? `Downloads · ${activeDownloads} active` : "Downloads"}
-            className={`${toolbarBtn(downloadsOpen)} w-8 ${activeDownloads > 0 ? "text-[var(--accent)]" : ""}`}
+            aria-label={
+              liveDownload
+                ? `Downloads, ${liveDownload.progressPercent}% of ${liveDownload.fileName}`
+                : activeDownloads > 0
+                  ? `Downloads, ${activeDownloads} active`
+                  : "Downloads"
+            }
+            title={
+              liveDownload
+                ? `Downloading ${liveDownload.fileName} · ${liveDownload.progressPercent}%`
+                : justCompletedDownload
+                  ? `Downloaded ${justCompletedDownload.fileName}`
+                  : activeDownloads > 0
+                    ? `Downloads · ${activeDownloads} active`
+                    : "Downloads"
+            }
+            className={`${toolbarBtn(downloadsOpen)} relative w-8 ${
+              liveDownload || activeDownloads > 0
+                ? "text-[var(--accent)]"
+                : justCompletedDownload
+                  ? "text-emerald-400"
+                  : ""
+            }`}
           >
-            <Download
-              size={14}
-              aria-hidden="true"
-              className={activeDownloads > 0 ? "animate-pulse" : undefined}
-            />
+            <span className="relative inline-flex">
+              <Download
+                size={14}
+                aria-hidden="true"
+                className={
+                  liveDownload
+                    ? "animate-pulse"
+                    : justCompletedDownload
+                      ? "animate-bounce"
+                      : undefined
+                }
+              />
+              {liveDownload && (
+                <svg
+                  className="pointer-events-none absolute -left-[6px] -top-[6px] h-[26px] w-[26px] -rotate-90"
+                  viewBox="0 0 26 26"
+                  aria-hidden="true"
+                >
+                  <circle
+                    cx="13"
+                    cy="13"
+                    r="11"
+                    fill="none"
+                    stroke="var(--stroke-soft)"
+                    strokeWidth="2"
+                  />
+                  <circle
+                    cx="13"
+                    cy="13"
+                    r="11"
+                    fill="none"
+                    stroke="var(--accent)"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeDasharray={2 * Math.PI * 11}
+                    strokeDashoffset={2 * Math.PI * 11 * (1 - liveDownload.progressPercent / 100)}
+                    className="transition-[stroke-dashoffset] duration-300"
+                  />
+                </svg>
+              )}
+            </span>
           </button>
 
           {downloadsOpen && (
             <DownloadsPopover
               downloads={downloads}
               onRefresh={() => onDownloadsRefresh?.()}
+              progress={liveDownload}
               anchorStyle={panelStyle(anchorFor(downloadsBtnRef.current))}
             />
           )}

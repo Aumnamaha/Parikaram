@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { Minimize2, X } from "lucide-react";
 import type { BrowserSnapshot, AppInfo, SplitOrientation } from "./types/browser";
-import type { ProfileRecord, BookmarkEntry, DrawerTab, ShieldStatus, DownloadRecord } from "./types/store";
+import type { ProfileRecord, BookmarkEntry, DrawerTab, ShieldStatus, DownloadRecord, DownloadProgressPayload } from "./types/store";
 import type { PermissionRequest } from "./types/permissions";
 import type { DragRegionStyle } from "./types/style";
 import { Sidebar } from "./components/Sidebar";
@@ -114,6 +114,8 @@ function App() {
   const [findOpen, setFindOpen] = useState(false);
   const [downloadsOpen, setDownloadsOpen] = useState(false);
   const [downloads, setDownloads] = useState<DownloadRecord[]>([]);
+  // Latest live WebView2 download progress payload (TopBar ring + popover bar).
+  const [downloadProgress, setDownloadProgress] = useState<DownloadProgressPayload | null>(null);
 
   // Latest snapshot for keyboard handlers, so the listener is registered once
   // instead of being torn down and re-added on every tab change.
@@ -208,9 +210,33 @@ function App() {
     void fetchDownloads().then((data) => {
       if (!disposed && data) setDownloads(data);
     });
+    // Native DownloadOperation events drive the TopBar animation and
+    // auto-open the Download Manager popover (overlayHidden hides the
+    // webviews behind it); started/completed carry `autoOpen: true`.
+    const timers: number[] = [];
     void Promise.all([
       listen("download:started", () => void refreshDownloads()),
       listen("download:finished", () => void refreshDownloads()),
+      listen<DownloadProgressPayload>("parikaram://download-updated", (event) => {
+        const payload = event.payload;
+        setDownloadProgress(payload);
+        if (payload.autoOpen) {
+          setDownloadsOpen(true);
+          void refreshDownloads();
+        }
+        if (payload.phase === "completed" || payload.phase === "interrupted") {
+          // Keep the completion flash on the button briefly, then settle.
+          timers.push(
+            window.setTimeout(
+              () =>
+                setDownloadProgress((current) =>
+                  current && current.timestampMs === payload.timestampMs ? null : current
+                ),
+              2500
+            )
+          );
+        }
+      }),
     ])
       .then((handles) => {
         if (disposed) handles.forEach((off) => off());
@@ -219,6 +245,7 @@ function App() {
       .catch((e) => console.error("Failed to watch downloads:", e));
     return () => {
       disposed = true;
+      timers.forEach((timer) => window.clearTimeout(timer));
       unlisteners.forEach((off) => off());
     };
   }, [fetchDownloads, refreshDownloads]);
@@ -708,6 +735,7 @@ function App() {
             downloadsOpen={downloadsOpen}
             onDownloadsPopoverToggle={setDownloadsOpen}
             onDownloadsRefresh={refreshDownloads}
+            downloadProgress={downloadProgress}
             extensionsOpen={extensionsPopoverOpen}
             onExtensionsPopoverToggle={setExtensionsPopoverOpen}
             accountsOpen={accountsPopoverOpen}

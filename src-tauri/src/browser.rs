@@ -2146,6 +2146,274 @@ fn install_frame_auth_escape(webview: &tauri::Webview) {
 #[cfg(not(windows))]
 fn install_frame_auth_escape(_webview: &tauri::Webview) {}
 
+/// Live download progress payload emitted on `parikaram://download-updated`.
+/// Serialized camelCase because the React shell reads these fields directly.
+#[cfg(desktop)]
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadProgressPayload {
+    /// `started` | `progress` | `completed` | `interrupted`
+    pub phase: String,
+    pub file_name: String,
+    pub url: String,
+    pub save_path: String,
+    pub received_bytes: u64,
+    pub total_bytes: u64,
+    pub progress_percent: u8,
+    /// Renderer should auto-open the Download Manager popover.
+    pub auto_open: bool,
+    pub timestamp_ms: i64,
+}
+
+/// Clamped 0..=100 progress percentage; unknown totals report 0.
+#[cfg(desktop)]
+pub fn compute_download_progress_percent(received_bytes: u64, total_bytes: u64) -> u8 {
+    if total_bytes == 0 {
+        return 0;
+    }
+    let percent = (received_bytes as f64 / total_bytes as f64) * 100.0;
+    percent.clamp(0.0, 100.0) as u8
+}
+
+/// Basename of a Windows or POSIX path for display; empty input means "download".
+#[cfg(desktop)]
+pub fn extract_filename_from_path(path: &str) -> String {
+    let trimmed = path.trim().trim_end_matches(['/', '\\']);
+    let name = trimmed.rsplit(['/', '\\']).next().unwrap_or("").trim();
+    if name.is_empty() {
+        "download".to_string()
+    } else {
+        name.to_string()
+    }
+}
+
+/// Maps the `COREWEBVIEW2_DOWNLOAD_STATE` integer codes
+/// (0 = InProgress, 1 = Interrupted, 2 = Completed) to their row-state labels.
+#[cfg(desktop)]
+pub fn download_state_label(code: i32) -> &'static str {
+    match code {
+        1 => "interrupted",
+        2 => "completed",
+        _ => "in_progress",
+    }
+}
+
+/// Builds a payload with derived percent + timestamp, then emits it on
+/// `parikaram://download-updated` for the renderer.
+#[cfg(desktop)]
+fn emit_download_progress(app: &AppHandle, mut payload: DownloadProgressPayload) {
+    use tauri::Emitter;
+    payload.progress_percent =
+        compute_download_progress_percent(payload.received_bytes, payload.total_bytes);
+    payload.timestamp_ms = crate::store::chrono_utc_ms();
+    let _ = app.emit("parikaram://download-updated", payload);
+}
+
+#[cfg(desktop)]
+fn download_progress_payload(
+    phase: &str,
+    file_name: &str,
+    url: &str,
+    save_path: &str,
+    received_bytes: u64,
+    total_bytes: u64,
+    auto_open: bool,
+) -> DownloadProgressPayload {
+    DownloadProgressPayload {
+        phase: phase.to_string(),
+        file_name: file_name.to_string(),
+        url: url.to_string(),
+        save_path: save_path.to_string(),
+        received_bytes,
+        total_bytes,
+        progress_percent: 0,
+        auto_open,
+        timestamp_ms: 0,
+    }
+}
+
+/// Windows-only live download tracking: hooks `ICoreWebView2_4::
+/// add_DownloadStarting` (after wry's own handler, which owns the save-path
+/// decision) so every download also drives live byte progress and final
+/// state transitions into the TopBar animation and the auto-opening
+/// Download Manager popover via `parikaram://download-updated`.
+#[cfg(windows)]
+fn install_download_tracking(app: &AppHandle, webview: &tauri::Webview) {
+    // Own the handle so the COM callbacks (which must be 'static) can emit.
+    let app = app.clone();
+    use std::sync::{Arc, Mutex};
+    use webview2_com::{
+        take_pwstr, BytesReceivedChangedEventHandler, DownloadStartingEventHandler,
+        Microsoft::Web::WebView2::Win32::{
+            ICoreWebView2_4, COREWEBVIEW2_DOWNLOAD_STATE, COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
+            COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS,
+        },
+        StateChangedEventHandler,
+    };
+    use windows::core::{Interface, PWSTR};
+
+    let _ = webview.with_webview(move |platform| {
+        // SAFETY: `with_webview` runs on the UI thread that created these COM
+        // objects, which is the only thread allowed to touch them.
+        unsafe {
+            let Ok(core) = platform.controller().CoreWebView2() else {
+                return;
+            };
+            let Ok(core4) = core.cast::<ICoreWebView2_4>() else {
+                eprintln!("[download] ICoreWebView2_4 unavailable; live progress disabled");
+                return;
+            };
+            let handler = DownloadStartingEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else {
+                    return Ok(());
+                };
+                // Suppress Edge's built-in floating download shelf; wry's own
+                // handler (registered first) already pinned the Parikaram save
+                // path via `SetResultFilePath`.
+                let _ = args.SetHandled(true);
+                let Ok(operation) = args.DownloadOperation() else {
+                    return Ok(());
+                };
+                let uri = {
+                    let mut value = PWSTR::null();
+                    if operation.Uri(&mut value).is_ok() {
+                        take_pwstr(value)
+                    } else {
+                        String::new()
+                    }
+                };
+                let save_path = {
+                    let mut value = PWSTR::null();
+                    if args.ResultFilePath(&mut value).is_ok() {
+                        take_pwstr(value)
+                    } else {
+                        String::new()
+                    }
+                };
+                let total_bytes = {
+                    let mut value: i64 = 0;
+                    let _ = operation.TotalBytesToReceive(&mut value);
+                    value.max(0) as u64
+                };
+                let received_bytes = {
+                    let mut value: i64 = 0;
+                    let _ = operation.BytesReceived(&mut value);
+                    value.max(0) as u64
+                };
+                let file_name = extract_filename_from_path(&save_path);
+                emit_download_progress(
+                    &app,
+                    download_progress_payload(
+                        "started",
+                        &file_name,
+                        &uri,
+                        &save_path,
+                        received_bytes,
+                        total_bytes,
+                        true,
+                    ),
+                );
+
+                // Live byte progress; throttled to a percent change or a
+                // 256 KiB delta so large fast downloads do not flood the bus.
+                let last_emitted = Arc::new(Mutex::new((received_bytes, 0u8)));
+                let op_for_bytes = operation.clone();
+                let last_for_bytes = Arc::clone(&last_emitted);
+                let app_for_bytes = app.clone();
+                let file_for_bytes = file_name.clone();
+                let uri_for_bytes = uri.clone();
+                let path_for_bytes = save_path.clone();
+                let _ = operation.add_BytesReceivedChanged(
+                    &BytesReceivedChangedEventHandler::create(Box::new(move |_, _| {
+                        let mut received: i64 = 0;
+                        if op_for_bytes.BytesReceived(&mut received).is_err() {
+                            return Ok(());
+                        }
+                        let mut total: i64 = 0;
+                        let _ = op_for_bytes.TotalBytesToReceive(&mut total);
+                        let received = received.max(0) as u64;
+                        let total = total.max(0) as u64;
+                        let percent = compute_download_progress_percent(received, total);
+                        {
+                            let mut guard =
+                                last_for_bytes.lock().unwrap_or_else(|e| e.into_inner());
+                            let delta = received.saturating_sub(guard.0);
+                            if guard.1 == percent && delta < 256 * 1024 {
+                                return Ok(());
+                            }
+                            *guard = (received, percent);
+                        }
+                        emit_download_progress(
+                            &app_for_bytes,
+                            download_progress_payload(
+                                "progress",
+                                &file_for_bytes,
+                                &uri_for_bytes,
+                                &path_for_bytes,
+                                received,
+                                total,
+                                false,
+                            ),
+                        );
+                        Ok(())
+                    })),
+                    &mut 0i64,
+                );
+
+                // Final transitions (Completed / Interrupted) re-open the
+                // Download Manager popover with `auto_open: true`.
+                let op_for_state = operation.clone();
+                let app_for_state = app.clone();
+                let file_for_state = file_name.clone();
+                let uri_for_state = uri.clone();
+                let path_for_state = save_path.clone();
+                let _ = operation.add_StateChanged(
+                    &StateChangedEventHandler::create(Box::new(move |_, _| {
+                        let mut state = COREWEBVIEW2_DOWNLOAD_STATE::default();
+                        if op_for_state.State(&mut state).is_err() {
+                            return Ok(());
+                        }
+                        if state == COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS {
+                            return Ok(());
+                        }
+                        let mut received: i64 = 0;
+                        let _ = op_for_state.BytesReceived(&mut received);
+                        let mut total: i64 = 0;
+                        let _ = op_for_state.TotalBytesToReceive(&mut total);
+                        let phase = if state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
+                            "completed"
+                        } else {
+                            "interrupted"
+                        };
+                        emit_download_progress(
+                            &app_for_state,
+                            download_progress_payload(
+                                phase,
+                                &file_for_state,
+                                &uri_for_state,
+                                &path_for_state,
+                                received.max(0) as u64,
+                                total.max(0) as u64,
+                                true,
+                            ),
+                        );
+                        Ok(())
+                    })),
+                    &mut 0i64,
+                );
+                Ok(())
+            }));
+            let mut token = 0i64;
+            if let Err(error) = core4.add_DownloadStarting(&handler, &mut token) {
+                eprintln!("[download] failed to attach DownloadStarting handler: {error}");
+            }
+        }
+    });
+}
+
+#[cfg(not(windows))]
+fn install_download_tracking(_app: &AppHandle, _webview: &tauri::Webview) {}
+
 #[cfg(desktop)]
 pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
     use tauri::webview::WebviewBuilder;
@@ -2378,6 +2646,9 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
                         // Trapped `ogs.google.com` subframe auth navigations
                         // escape to the top-level frame (YouTube same-tab flow).
                         install_frame_auth_escape(&webview);
+                        // Live WebView2 download progress -> TopBar animation
+                        // and auto-opening Download Manager popover.
+                        install_download_tracking(app, &webview);
                     }
                     Err(e) => eprintln!("Failed to add primary child webview {}: {}", label, e),
                 }
@@ -2511,6 +2782,8 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
                             // Same trapped-subframe auth escape as the primary
                             // pane.
                             install_frame_auth_escape(&webview);
+                            // Same live download tracking as the primary pane.
+                            install_download_tracking(app, &webview);
                         }
                         Err(e) => {
                             eprintln!("Failed to add split child webview tab-{}: {}", sid, e)
@@ -4025,5 +4298,54 @@ mod tests {
                 "must NOT escape: {url}"
             );
         }
+    }
+
+    #[test]
+    fn test_compute_download_progress_percent() {
+        assert_eq!(compute_download_progress_percent(0, 0), 0);
+        assert_eq!(compute_download_progress_percent(50, 100), 50);
+        assert_eq!(compute_download_progress_percent(100, 100), 100);
+        // Over-delivery and unknown totals clamp safely.
+        assert_eq!(compute_download_progress_percent(200, 100), 100);
+        assert_eq!(compute_download_progress_percent(1234, 0), 0);
+    }
+
+    #[test]
+    fn test_extract_filename_from_path() {
+        assert_eq!(
+            extract_filename_from_path(r"C:\Users\a\Reports\q4.pdf"),
+            "q4.pdf"
+        );
+        assert_eq!(
+            extract_filename_from_path("/home/a/downloads/archive.tar.gz"),
+            "archive.tar.gz"
+        );
+        // Mixed separators and trailing slashes still yield the basename.
+        assert_eq!(
+            extract_filename_from_path("/tmp/mixed\\name.bin"),
+            "name.bin"
+        );
+        assert_eq!(
+            extract_filename_from_path(r"C:\files\movie.mp4\"),
+            "movie.mp4"
+        );
+        // Degenerate inputs fall back to a generic label.
+        assert_eq!(extract_filename_from_path(""), "download");
+        assert_eq!(extract_filename_from_path("   "), "download");
+        assert_eq!(
+            extract_filename_from_path("plain-file.zip"),
+            "plain-file.zip"
+        );
+    }
+
+    #[test]
+    fn test_download_state_label_maps_com_codes() {
+        // COREWEBVIEW2_DOWNLOAD_STATE: 0 = InProgress, 1 = Interrupted, 2 = Completed.
+        assert_eq!(download_state_label(0), "in_progress");
+        assert_eq!(download_state_label(1), "interrupted");
+        assert_eq!(download_state_label(2), "completed");
+        // Unknown codes degrade to in_progress, never panic.
+        assert_eq!(download_state_label(99), "in_progress");
+        assert_eq!(download_state_label(-1), "in_progress");
     }
 }

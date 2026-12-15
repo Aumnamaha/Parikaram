@@ -1,17 +1,28 @@
 import { invoke } from "@tauri-apps/api/core";
 import { CheckCircle2, Download, FolderOpen, Loader2, Trash2, TriangleAlert } from "lucide-react";
-import type { DownloadRecord, DownloadStatus } from "../types/store";
+import type { DownloadRecord, DownloadProgressPayload, DownloadStatus } from "../types/store";
 import { getHost } from "../lib/url";
 
 interface DownloadsPopoverProps {
   downloads: DownloadRecord[];
   onRefresh: () => void;
+  /** Live native DownloadOperation progress for the in-flight row, if any. */
+  progress?: DownloadProgressPayload | null;
   /**
    * Viewport-anchored positioning (position: fixed) computed by the TopBar
    * from the trigger button's bounding rect, so the popover is never clipped
    * above the window or off-screen.
    */
   anchorStyle?: React.CSSProperties;
+}
+
+/** Human-readable byte size for live progress rows. */
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  const exponent = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024)));
+  const value = bytes / 1024 ** exponent;
+  return `${exponent === 0 ? value : value.toFixed(1)} ${units[exponent]}`;
 }
 
 function StatusMark({ status }: { status: DownloadStatus }) {
@@ -32,8 +43,15 @@ function StatusMark({ status }: { status: DownloadStatus }) {
 }
 
 /** Recent download history with native Open / Show in Folder actions. */
-export function DownloadsPopover({ downloads, onRefresh, anchorStyle }: DownloadsPopoverProps) {
+export function DownloadsPopover({ downloads, onRefresh, progress, anchorStyle }: DownloadsPopoverProps) {
   const active = downloads.filter((download) => download.status === "in_progress").length;
+  // Match the live progress payload to its history row (URL first, name fallback).
+  const liveFor = (download: DownloadRecord): DownloadProgressPayload | null => {
+    if (!progress || download.status !== "in_progress") return null;
+    if (progress.url && progress.url === download.url) return progress;
+    if (progress.fileName === download.fileName) return progress;
+    return null;
+  };
 
   const clear = () => {
     invoke("clear_downloads").then(onRefresh).catch(console.error);
@@ -93,6 +111,26 @@ export function DownloadsPopover({ downloads, onRefresh, anchorStyle }: Download
                     {download.fileName}
                   </span>
                 </div>
+
+                {(() => {
+                  const live = liveFor(download);
+                  if (!live) return null;
+                  return (
+                    <div className="mt-1">
+                      <div className="h-1 w-full overflow-hidden rounded-full bg-[var(--stroke-soft)]">
+                        <div
+                          className="h-full rounded-full bg-[var(--accent)] transition-[width] duration-300"
+                          style={{ width: `${live.progressPercent}%` }}
+                        />
+                      </div>
+                      <div className="mono mt-0.5 text-[9px] text-[var(--text-muted)]">
+                        {live.totalBytes > 0
+                          ? `${formatBytes(live.receivedBytes)} / ${formatBytes(live.totalBytes)} · ${live.progressPercent}%`
+                          : formatBytes(live.receivedBytes)}
+                      </div>
+                    </div>
+                  );
+                })()}
 
                 <div className="mt-1 flex items-center gap-1.5">
                   <span className="mono min-w-0 flex-1 truncate text-[9px] text-[var(--text-muted)]">
