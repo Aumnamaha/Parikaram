@@ -1,9 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   ArrowLeft,
+  ArrowLeftRight,
   ArrowRight,
+  Columns2,
+  Rows2,
   RotateCw,
   Lock,
   ShieldAlert,
@@ -15,8 +19,10 @@ import {
   Layers,
   Puzzle,
   Download,
+  X,
 } from "lucide-react";
-import type { BrowserSnapshot } from "../types/browser";
+import type { BrowserSnapshot, HistoryChangedPayload, HistoryState, SplitOrientation } from "../types/browser";
+import { HAS_TAURI } from "../lib/tauri";
 import type { ShieldStatus, DownloadRecord } from "../types/store";
 import { DownloadsPopover } from "./DownloadsPopover";
 import type { DragRegionStyle } from "../types/style";
@@ -30,6 +36,12 @@ interface TopBarProps {
   snap: BrowserSnapshot | null;
   onRefresh: () => void;
   onToggleSplit: () => void;
+  /** Applies an explicit split pair + layout (Side-by-Side / Top-Bottom). */
+  onApplySplit?: (secondaryTabId: string | null, orientation: SplitOrientation) => void;
+  /** Splits the active tab with the next candidate in the requested layout. */
+  onSplitActiveWithNext?: (orientation: SplitOrientation) => void;
+  /** Swaps the primary and secondary split panes. */
+  onSwapSplitPanes?: () => void;
   onOpenCommandPalette: () => void;
   onToggleAiSidebar?: () => void;
   shieldStatus?: ShieldStatus | null;
@@ -72,6 +84,9 @@ export function TopBar({
   snap,
   onRefresh,
   onToggleSplit,
+  onApplySplit,
+  onSplitActiveWithNext,
+  onSwapSplitPanes,
   onOpenCommandPalette,
   onToggleAiSidebar,
   aiOpen,
@@ -97,6 +112,12 @@ export function TopBar({
   const extensionsPanelRef = useRef<HTMLDivElement>(null);
   const downloadsBtnRef = useRef<HTMLButtonElement>(null);
   const downloadsPanelRef = useRef<HTMLSpanElement>(null);
+  const splitBtnRef = useRef<HTMLButtonElement>(null);
+  const splitPanelRef = useRef<HTMLDivElement>(null);
+  const [splitOpen, setSplitOpen] = useState(false);
+  // WebView2 native CanGoBack/CanGoForward for the active tab (SPA-aware on
+  // YouTube/Shorts); `null` fields mean "unknown" and keep buttons enabled.
+  const [historyState, setHistoryState] = useState<HistoryState | null>(null);
   const activeDownloads = downloads.filter((download) => download.status === "in_progress").length;
 
   const activeTab = snap?.tabs.find((t) => t.id === snap?.active_tab_id) ?? null;
@@ -175,12 +196,13 @@ export function TopBar({
   // Every TopBar popover is rendered `position: fixed` below its trigger,
   // clamped so it can never extend above the window top (y < 0) or off the
   // right edge: the header, stats and footer stay 100% visible.
-  const anyPopoverOpen = shieldOpen || downloadsOpen || extensionsOpen;
+  const anyPopoverOpen = shieldOpen || downloadsOpen || extensionsOpen || splitOpen;
 
   const closeAllPopovers = useCallback(() => {
     onShieldPopoverToggle(false);
     onDownloadsPopoverToggle?.(false);
     onExtensionsPopoverToggle?.(false);
+    setSplitOpen(false);
   }, [onShieldPopoverToggle, onDownloadsPopoverToggle, onExtensionsPopoverToggle]);
 
   const anchorFor = (el: HTMLElement | null): { top: number; right: number } => {
@@ -207,7 +229,7 @@ export function TopBar({
     // on the transparent backdrop closes every open popover immediately.
     const onPointerDown = (e: PointerEvent) => {
       const target = e.target as Node;
-      const insidePanel = [shieldPanelRef, extensionsPanelRef, downloadsPanelRef].some(
+      const insidePanel = [shieldPanelRef, extensionsPanelRef, downloadsPanelRef, splitPanelRef].some(
         (ref) => ref.current?.contains(target),
       );
       if (!insidePanel) closeAllPopovers();
@@ -223,6 +245,39 @@ export function TopBar({
       window.removeEventListener("blur", onBlur);
     };
   }, [anyPopoverOpen, closeAllPopovers]);
+
+  // Keeps Back/Forward honest on SPA-heavy sites: query the native
+  // CanGoBack/CanGoForward when the active tab changes, then follow every
+  // WebView2 `HistoryChanged` event (fires for `pushState` entries too).
+  useEffect(() => {
+    const tabId = snap?.active_tab_id;
+    if (!tabId || !HAS_TAURI) {
+      setHistoryState(null);
+      return;
+    }
+    let cancelled = false;
+    invoke<HistoryState>("get_history_state", { tabId })
+      .then((state) => {
+        if (!cancelled) setHistoryState(state);
+      })
+      .catch(() => setHistoryState(null));
+    let unlistenFn: (() => void) | undefined;
+    listen<HistoryChangedPayload>("parikaram://history-changed", (event) => {
+      if (event.payload.tabId !== tabId) return;
+      setHistoryState({
+        canGoBack: event.payload.canGoBack,
+        canGoForward: event.payload.canGoForward,
+      });
+    })
+      .then((fn) => {
+        unlistenFn = fn;
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+      unlistenFn?.();
+    };
+  }, [snap?.active_tab_id]);
 
   const hasActiveTab = !!snap && !!snap.active_tab_id;
   const isReady = hasActiveTab && activeTab !== null;
@@ -249,16 +304,16 @@ export function TopBar({
         <div className="flex items-center gap-0.5">
           <button
             onClick={() => hasActiveTab && invoke("go_back_tab", { tabId: snap!.active_tab_id! }).then(onRefresh).catch(console.error)}
-            disabled={!isReady}
+            disabled={!isReady || historyState?.canGoBack === false}
             aria-label="Back"
-            title="Back"
+            title="Back (includes YouTube/Shorts in-page history)"
             className="icon-btn"
           >
             <ArrowLeft size={15} />
           </button>
           <button
             onClick={() => hasActiveTab && invoke("go_forward_tab", { tabId: snap!.active_tab_id! }).then(onRefresh).catch(console.error)}
-            disabled={!isReady}
+            disabled={!isReady || historyState?.canGoForward === false}
             aria-label="Forward"
             title="Forward"
             className="icon-btn"
@@ -458,15 +513,105 @@ export function TopBar({
           </div>
         )}
 
-        <button
-          onClick={onToggleSplit}
-          aria-label="Toggle split view"
-          aria-pressed={!!snap?.split_tab_id}
-          title={`Toggle split view (${formatShortcut(["Shift", "Mod", "\\"])})`}
-          className={`${toolbarBtn(!!snap?.split_tab_id)} w-8`}
-        >
-          <SplitSquareHorizontal size={14} />
-        </button>
+        {/* Split layout picker: Side-by-Side / Top-Bottom / Swap / Exit. */}
+        <span className="relative flex" style={noDrag}>
+          <button
+            ref={splitBtnRef}
+            onClick={() => setSplitOpen((p) => !p)}
+            aria-label="Split view layout"
+            aria-expanded={splitOpen}
+            aria-haspopup="menu"
+            aria-pressed={!!snap?.split_tab_id}
+            title={`Split view (${formatShortcut(["Shift", "Mod", "\\"])})`}
+            className={`${toolbarBtn(!!snap?.split_tab_id || splitOpen)} w-8`}
+          >
+            {snap?.split_tab_id && snap.split_orientation === "vertical" ? (
+              <Rows2 size={14} />
+            ) : (
+              <SplitSquareHorizontal size={14} />
+            )}
+          </button>
+
+          {splitOpen && (
+            <div
+              ref={splitPanelRef}
+              role="menu"
+              aria-label="Split layout"
+              style={panelStyle(anchorFor(splitBtnRef.current))}
+              className="glass animate-rise edge-light w-44 bg-[var(--glass-strong)] p-1"
+            >
+              {snap?.split_tab_id ? (
+                <>
+                  <button
+                    role="menuitem"
+                    onClick={() => {
+                      onApplySplit?.(snap.split_tab_id, "horizontal");
+                      setSplitOpen(false);
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[11px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--glass-hover)] hover:text-[var(--text-primary)]"
+                  >
+                    <Columns2 size={12} /> Side-by-Side
+                  </button>
+                  <button
+                    role="menuitem"
+                    onClick={() => {
+                      onApplySplit?.(snap.split_tab_id, "vertical");
+                      setSplitOpen(false);
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[11px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--glass-hover)] hover:text-[var(--text-primary)]"
+                  >
+                    <Rows2 size={12} /> Top-Bottom
+                  </button>
+                  <button
+                    role="menuitem"
+                    onClick={() => {
+                      onSwapSplitPanes?.();
+                      setSplitOpen(false);
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[11px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--glass-hover)] hover:text-[var(--text-primary)]"
+                  >
+                    <ArrowLeftRight size={12} /> Swap panes
+                  </button>
+                  <button
+                    role="menuitem"
+                    onClick={() => {
+                      onApplySplit?.(null, snap.split_orientation);
+                      setSplitOpen(false);
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[11px] text-rose-400 transition-colors hover:bg-rose-500/10 hover:text-rose-300"
+                  >
+                    <X size={12} /> Exit split
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button
+                    role="menuitem"
+                    onClick={() => {
+                      if (onSplitActiveWithNext) onSplitActiveWithNext("horizontal");
+                      else onToggleSplit();
+                      setSplitOpen(false);
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[11px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--glass-hover)] hover:text-[var(--text-primary)]"
+                  >
+                    <Columns2 size={12} /> Side-by-Side
+                  </button>
+                  <button
+                    role="menuitem"
+                    onClick={() => {
+                      if (onSplitActiveWithNext) onSplitActiveWithNext("vertical");
+                      else onToggleSplit();
+                      setSplitOpen(false);
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[11px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--glass-hover)] hover:text-[var(--text-primary)]"
+                  >
+                    <Rows2 size={12} /> Top-Bottom
+                  </button>
+                </>
+              )}
+            </div>
+          )}
+        </span>
 
         <span ref={downloadsPanelRef}>
           <button

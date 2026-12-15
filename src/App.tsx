@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { Minimize2, X } from "lucide-react";
-import type { BrowserSnapshot, AppInfo } from "./types/browser";
+import type { BrowserSnapshot, AppInfo, SplitOrientation } from "./types/browser";
 import type { ProfileRecord, BookmarkEntry, DrawerTab, ShieldStatus, DownloadRecord } from "./types/store";
 import type { PermissionRequest } from "./types/permissions";
 import type { DragRegionStyle } from "./types/style";
@@ -45,6 +45,7 @@ function makeDefaultSnapshot(): BrowserSnapshot {
     ],
     active_tab_id: WELCOME_TAB_ID,
     split_tab_id: null,
+    split_orientation: "horizontal",
     viewport: { x: 0, y: 0, width: 1360, height: 860 },
     overlay_hidden: false,
     is_fullscreen: false,
@@ -371,18 +372,50 @@ function App() {
     };
   }, [snap.active_tab_id, activeProfileId]);
 
-  const toggleSplitView = useCallback(async () => {
+  /** Applies an explicit split pair + layout orientation (Side-by-Side or Top-Bottom). */
+  const splitWith = useCallback(async (secondaryTabId: string | null, orientation: SplitOrientation) => {
+    await invoke("set_split_tabs", { secondaryTabId, orientation }).then(refreshTabs).catch(console.error);
+  }, [refreshTabs]);
+
+  /**
+   * Splits the active tab with the next non-active tab of the active space in
+   * the requested layout; while a split is already open it re-applies the
+   * existing pair with the new layout instead of opening a third tab.
+   */
+  const splitActiveWithNext = useCallback(async (orientation: SplitOrientation) => {
     const current = snapRef.current;
     if (current.split_tab_id) {
-      await invoke("set_split_tabs", { secondaryTabId: null }).then(refreshTabs).catch(console.error);
+      await splitWith(current.split_tab_id, orientation);
       return;
     }
     // Splitting with a single tab would open the same page twice.
     const candidates = current.tabs.filter((t) => t.space_id === current.active_space_id && !t.pinned);
     const nextTab = candidates.find((t) => t.id !== current.active_tab_id);
     if (!nextTab) return;
-    await invoke("set_split_tabs", { secondaryTabId: nextTab.id }).then(refreshTabs).catch(console.error);
-  }, [refreshTabs]);
+    await splitWith(nextTab.id, orientation);
+  }, [splitWith]);
+
+  /** Swaps the two split panes: the secondary becomes primary and vice versa. */
+  const swapSplitPanes = useCallback(async () => {
+    const current = snapRef.current;
+    if (!current.split_tab_id || !current.active_tab_id) return;
+    if (current.split_tab_id === current.active_tab_id) return;
+    const oldActive = current.active_tab_id;
+    const oldSecondary = current.split_tab_id;
+    const orientation = current.split_orientation;
+    // Activate the secondary pane first, then re-pair with the old primary.
+    await invoke("activate_tab", { tabId: oldSecondary }).catch(console.error);
+    await splitWith(oldActive, orientation);
+  }, [splitWith]);
+
+  const toggleSplitView = useCallback(async () => {
+    const current = snapRef.current;
+    if (current.split_tab_id) {
+      await splitWith(null, current.split_orientation);
+      return;
+    }
+    await splitActiveWithNext("horizontal");
+  }, [splitActiveWithNext, splitWith]);
 
   const openTab = useCallback(() => {
     invoke("create_tab", { url: null, pinned: false }).then(refreshTabs).catch(console.error);
@@ -653,6 +686,9 @@ function App() {
               fetchShieldStatus();
             }}
             onToggleSplit={toggleSplitView}
+            onApplySplit={splitWith}
+            onSplitActiveWithNext={splitActiveWithNext}
+            onSwapSplitPanes={swapSplitPanes}
             onOpenCommandPalette={() => setCommandPaletteOpen(true)}
             onToggleAiSidebar={() => setAiSidebarOpen((p) => !p)}
             aiOpen={aiSidebarOpen}
@@ -686,6 +722,7 @@ function App() {
               onRefresh={refreshTabs}
               collapsed={sidebarCollapsed}
               onToggleCollapse={() => setSidebarCollapsed((p) => !p)}
+              onApplySplit={splitWith}
               profiles={profiles}
               activeProfileId={activeProfileId}
               theme={theme}

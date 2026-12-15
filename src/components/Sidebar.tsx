@@ -2,8 +2,10 @@ import { useState } from "react";
 import {
   ChevronLeft,
   ChevronRight,
+  Columns2,
   Plus,
   Moon,
+  Rows2,
   X,
   Pin,
   SplitSquareHorizontal,
@@ -26,7 +28,7 @@ import {
   Tag,
 } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
-import type { BrowserSnapshot } from "../types/browser";
+import type { BrowserSnapshot, SplitOrientation } from "../types/browser";
 import { ProfileSwitcher } from "./ProfileSwitcher";
 import type { ProfileRecord } from "../types/store";
 import type { DragRegionStyle } from "../types/style";
@@ -41,6 +43,8 @@ interface SidebarProps {
   onRefresh: () => void;
   collapsed: boolean;
   onToggleCollapse: () => void;
+  /** Applies a split pair with an explicit layout (Side-by-Side / Top-Bottom). */
+  onApplySplit?: (secondaryTabId: string | null, orientation: SplitOrientation) => void;
   profiles?: ProfileRecord[];
   activeProfileId?: string;
   theme: ThemeId;
@@ -94,6 +98,7 @@ export function Sidebar({
   onRefresh,
   collapsed,
   onToggleCollapse,
+  onApplySplit,
   profiles = [],
   activeProfileId = "default",
   theme,
@@ -103,6 +108,8 @@ export function Sidebar({
   const [newSpaceName, setNewSpaceName] = useState("");
   const [newSpaceIcon] = useState("folder");
   const [newSpaceColor, setNewSpaceColor] = useState("#6366f1");
+  // Ctrl/Cmd + Left-Click multi-select (max 2 tabs) for the split picker.
+  const [selectedTabIds, setSelectedTabIds] = useState<string[]>([]);
 
   /* snap is always non-null — App.tsx initializes DEFAULT_SNAPSHOT */
   if (!snap) {
@@ -118,6 +125,35 @@ export function Sidebar({
 
   const pinnedTabs = snap.tabs.filter((t) => t.pinned && t.space_id === snap.active_space_id);
   const regularTabs = snap.tabs.filter((t) => !t.pinned && t.space_id === snap.active_space_id);
+
+  /**
+   * Plain click activates the tab and clears any multi-selection; Ctrl/Cmd +
+   * click toggles the tab in the selection (auto-pairing with the active tab
+   * so one extra click immediately selects a split pair, capped at 2).
+   */
+  const handleTabClick = (e: React.MouseEvent, tabId: string) => {
+    if (e.ctrlKey || e.metaKey) {
+      setSelectedTabIds((prev) => {
+        if (prev.includes(tabId)) return prev.filter((id) => id !== tabId);
+        const base =
+          prev.length === 0 && snap.active_tab_id && snap.active_tab_id !== tabId
+            ? [snap.active_tab_id, tabId]
+            : [...prev, tabId];
+        return base.slice(-2);
+      });
+      return;
+    }
+    setSelectedTabIds([]);
+    invoke("activate_tab", { tabId }).then(onRefresh).catch(console.error);
+  };
+
+  const applySelectionSplit = (orientation: SplitOrientation) => {
+    if (selectedTabIds.length !== 2 || !onApplySplit) return;
+    const secondary =
+      selectedTabIds.find((id) => id !== snap.active_tab_id) ?? selectedTabIds[1];
+    onApplySplit(secondary, orientation);
+    setSelectedTabIds([]);
+  };
   const activeProfile = profiles.find((p) => p.id === activeProfileId) ?? profiles[0];
 
   const handleCreateSpace = async () => {
@@ -245,28 +281,71 @@ export function Sidebar({
 
         <div aria-hidden="true" className="h-px w-full shrink-0 bg-[var(--stroke-soft)]" />
 
+        {/* Ctrl/Cmd+click split picker: shown while exactly 2 tabs are selected */}
+        {selectedTabIds.length === 2 && (
+          <div
+            className="flex shrink-0 items-center gap-1 rounded-lg bg-[#8B92F6]/10 px-1.5 py-1"
+            style={noDrag}
+            role="toolbar"
+            aria-label="Split selected tabs"
+          >
+            <span className="mono min-w-0 flex-1 truncate text-[9px] uppercase tracking-widest text-[#a5abff]">
+              Split Selected (2)
+            </span>
+            <button
+              onClick={() => applySelectionSplit("horizontal")}
+              title="Side-by-Side (Left | Right)"
+              aria-label="Split side-by-side"
+              className="flex h-5 w-5 items-center justify-center rounded text-[#a5abff] transition-colors hover:bg-[#8B92F6]/25 hover:text-white"
+            >
+              <Columns2 size={11} />
+            </button>
+            <button
+              onClick={() => applySelectionSplit("vertical")}
+              title="Top-Bottom"
+              aria-label="Split top-bottom"
+              className="flex h-5 w-5 items-center justify-center rounded text-[#a5abff] transition-colors hover:bg-[#8B92F6]/25 hover:text-white"
+            >
+              <Rows2 size={11} />
+            </button>
+            <button
+              onClick={() => setSelectedTabIds([])}
+              title="Clear selection"
+              aria-label="Clear selection"
+              className="flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] transition-colors hover:bg-[var(--glass-hover)] hover:text-[var(--text-primary)]"
+            >
+              <X size={10} />
+            </button>
+          </div>
+        )}
+
         {/* Pinned tabs */}
         {pinnedTabs.map((tab) => (
           <div
             key={tab.id}
-            className={`group flex shrink-0 items-center ${collapsed ? "h-9 w-9" : "h-9 w-full"} ${tab.isSleeping ? "opacity-55" : ""}`}
+            className={`group relative flex shrink-0 items-center ${collapsed ? "h-9 w-9" : "h-9 w-full"} ${tab.isSleeping ? "opacity-55" : ""}`}
           >
             <button
-              onClick={() => invoke("activate_tab", { tabId: tab.id }).then(onRefresh).catch(console.error)}
+              onClick={(e) => handleTabClick(e, tab.id)}
               aria-label={tab.title}
               aria-current={tab.is_active ? "page" : undefined}
-              title={tab.title}
+              title={`${tab.title} — Ctrl+click to multi-select for split`}
               className={`flex h-9 items-center rounded-xl transition-colors duration-200 ${
                 collapsed ? "w-9 justify-center" : "min-w-0 flex-1 justify-start gap-2.5 px-2.5"
               } ${
                 tab.is_active
                   ? "bg-[var(--glass)] text-[var(--text-primary)] shadow-[inset_0_0_0_1px_var(--stroke)]"
                   : "text-[var(--text-secondary)] hover:bg-[var(--glass-hover)]"
-              }`}
+              } ${selectedTabIds.includes(tab.id) ? "bg-[#8B92F6]/20 ring-1 ring-[#8B92F6]" : ""}`}
             >
               {tab.isSleeping ? <Moon size={12} aria-hidden="true" /> : <TabFavicon url={tab.url} />}
               {!collapsed && <span className="truncate text-xs font-medium">{tab.title || "Untitled"}</span>}
             </button>
+            {selectedTabIds.includes(tab.id) && (
+              <span className="mono pointer-events-none absolute -right-0.5 -top-0.5 flex h-3.5 w-3.5 items-center justify-center rounded-full bg-[#8B92F6] text-[8px] font-bold text-white">
+                {selectedTabIds.indexOf(tab.id) + 1}
+              </span>
+            )}
             {!collapsed && (
               <button
                 onClick={() => invoke("set_tab_pinned", { tabId: tab.id, pinned: false }).then(onRefresh).catch(console.error)}
@@ -284,24 +363,29 @@ export function Sidebar({
         {regularTabs.map((tab) => (
           <div
             key={tab.id}
-            className={`group flex shrink-0 items-center ${collapsed ? "h-9 w-9" : "h-9 w-full"} ${tab.isSleeping ? "opacity-55" : ""}`}
+            className={`group relative flex shrink-0 items-center ${collapsed ? "h-9 w-9" : "h-9 w-full"} ${tab.isSleeping ? "opacity-55" : ""}`}
           >
             <button
-              onClick={() => invoke("activate_tab", { tabId: tab.id }).then(onRefresh).catch(console.error)}
+              onClick={(e) => handleTabClick(e, tab.id)}
               aria-label={tab.title}
               aria-current={tab.is_active ? "page" : undefined}
-              title={tab.title}
+              title={`${tab.title} — Ctrl+click to multi-select for split`}
               className={`flex h-9 items-center rounded-xl transition-colors duration-200 ${
                 collapsed ? "w-9 justify-center" : "min-w-0 flex-1 justify-start gap-2.5 px-2.5"
               } ${
                 tab.is_active
                   ? "bg-[var(--glass)] text-[var(--text-primary)] shadow-[inset_0_0_0_1px_var(--stroke)]"
                   : "text-[var(--text-secondary)] hover:bg-[var(--glass-hover)]"
-              }`}
+              } ${selectedTabIds.includes(tab.id) ? "bg-[#8B92F6]/20 ring-1 ring-[#8B92F6]" : ""}`}
             >
               {tab.isSleeping ? <Moon size={12} aria-hidden="true" /> : <TabFavicon url={tab.url} />}
               {!collapsed && <span className="truncate text-xs font-medium">{tab.title || "Untitled"}</span>}
             </button>
+            {selectedTabIds.includes(tab.id) && (
+              <span className="mono pointer-events-none absolute -right-0.5 -top-0.5 flex h-3.5 w-3.5 items-center justify-center rounded-full bg-[#8B92F6] text-[8px] font-bold text-white">
+                {selectedTabIds.indexOf(tab.id) + 1}
+              </span>
+            )}
             {!collapsed && (
               <div className="flex flex-shrink-0 items-center gap-0.5 pr-0.5 opacity-0 transition-opacity duration-200 group-hover:opacity-100 group-focus-within:opacity-100">
                 <button

@@ -39,6 +39,30 @@ pub struct ViewportBounds {
     pub height: f64,
 }
 
+/// Split-view layout: `Horizontal` is Side-by-Side (Left | Right), `Vertical`
+/// is Top-Bottom. Serialized lowercase so the React shell sees
+/// `"horizontal"` / `"vertical"`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SplitOrientation {
+    #[default]
+    Horizontal,
+    Vertical,
+}
+
+/// Tolerant parser for the `orientation` argument of `set_split_tabs`: any
+/// unknown or missing value falls back to Side-by-Side so older renderers
+/// keep working unchanged.
+pub fn parse_split_orientation(raw: Option<&str>) -> SplitOrientation {
+    match raw
+        .map(|value| value.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("vertical") => SplitOrientation::Vertical,
+        _ => SplitOrientation::Horizontal,
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BrowserSnapshot {
     pub spaces: Vec<Space>,
@@ -46,6 +70,9 @@ pub struct BrowserSnapshot {
     pub tabs: Vec<TabInfo>,
     pub active_tab_id: Option<String>,
     pub split_tab_id: Option<String>,
+    /// Layout of the split panes (`horizontal` = Side-by-Side, `vertical` =
+    /// Top-Bottom). Only meaningful while `split_tab_id` is `Some`.
+    pub split_orientation: SplitOrientation,
     pub viewport: ViewportBounds,
     pub overlay_hidden: bool,
     /// True while the main window is in native OS fullscreen. Child webviews
@@ -73,30 +100,62 @@ pub fn normalize_input_to_url(raw: &str) -> String {
     format!("https://duckduckgo.com/?q={}", encoded)
 }
 
+/// Side-by-Side split geometry: two 50% columns separated by a 4px gap.
 #[allow(dead_code)]
 pub fn compute_pane_rects(
     viewport: &ViewportBounds,
     has_split: bool,
 ) -> (ViewportBounds, Option<ViewportBounds>) {
+    compute_pane_rects_with_orientation(viewport, has_split, SplitOrientation::Horizontal)
+}
+
+/// Split geometry for both layouts: `Horizontal` returns two 50% columns
+/// (Side-by-Side), `Vertical` returns two 50% rows (Top-Bottom), each pair
+/// separated by a 4px divider gap. Without a split the viewport is returned
+/// unchanged as the single primary pane.
+pub fn compute_pane_rects_with_orientation(
+    viewport: &ViewportBounds,
+    has_split: bool,
+    orientation: SplitOrientation,
+) -> (ViewportBounds, Option<ViewportBounds>) {
     if !has_split || viewport.width <= 0.0 || viewport.height <= 0.0 {
         return (viewport.clone(), None);
     }
     let gap = 4.0;
-    let left_width = (viewport.width - gap) / 2.0;
-    let right_x = viewport.x + left_width + gap;
-    let left = ViewportBounds {
-        x: viewport.x,
-        y: viewport.y,
-        width: left_width.max(0.0),
-        height: viewport.height,
-    };
-    let right = Some(ViewportBounds {
-        x: right_x,
-        y: viewport.y,
-        width: (viewport.width - gap - left_width).max(0.0),
-        height: viewport.height,
-    });
-    (left, right)
+    match orientation {
+        SplitOrientation::Horizontal => {
+            let left_width = (viewport.width - gap) / 2.0;
+            let left = ViewportBounds {
+                x: viewport.x,
+                y: viewport.y,
+                width: left_width.max(0.0),
+                height: viewport.height,
+            };
+            let right = Some(ViewportBounds {
+                x: viewport.x + left_width + gap,
+                y: viewport.y,
+                width: (viewport.width - gap - left_width).max(0.0),
+                height: viewport.height,
+            });
+            (left, right)
+        }
+        SplitOrientation::Vertical => {
+            let top_height = (viewport.height - gap) / 2.0;
+            let top = ViewportBounds {
+                x: viewport.x,
+                y: viewport.y,
+                width: viewport.width,
+                height: top_height.max(0.0),
+            };
+            let bottom = Some(ViewportBounds {
+                x: viewport.x,
+                y: viewport.y + top_height + gap,
+                width: viewport.width,
+                height: (viewport.height - gap - top_height).max(0.0),
+            });
+            (top, bottom)
+        }
+    }
 }
 
 /// Bounds the child webviews must actually occupy. In native fullscreen the
@@ -200,6 +259,7 @@ pub struct BrowserInner {
     pub tabs: Vec<TabInfo>,
     pub active_tab_id: Option<String>,
     pub split_tab_id: Option<String>,
+    pub split_orientation: SplitOrientation,
     pub viewport: ViewportBounds,
     pub overlay_hidden: bool,
     pub is_fullscreen: bool,
@@ -235,6 +295,7 @@ impl Default for BrowserInner {
             tabs: vec![welcome_tab],
             active_tab_id: Some(tid),
             split_tab_id: None,
+            split_orientation: SplitOrientation::default(),
             viewport: ViewportBounds {
                 x: 0.0,
                 y: 0.0,
@@ -263,6 +324,7 @@ impl BrowserState {
             tabs: inner.tabs.clone(),
             active_tab_id: inner.active_tab_id.clone(),
             split_tab_id: inner.split_tab_id.clone(),
+            split_orientation: inner.split_orientation,
             viewport: inner.viewport.clone(),
             overlay_hidden: inner.overlay_hidden,
             is_fullscreen: inner.is_fullscreen,
@@ -903,6 +965,237 @@ fn install_fullscreen_watcher(app: &AppHandle, webview: &tauri::Webview) {
 #[cfg(not(windows))]
 fn install_fullscreen_watcher(_app: &AppHandle, _webview: &tauri::Webview) {}
 
+// ── Touchpad swipe navigation & accurate history state ────────────────
+
+/// Horizontal wheel-delta magnitude (px) a two-finger trackpad swipe must
+/// accumulate before it counts as a back/forward gesture. Mirrored by
+/// `SWIPE_NAV_INIT_SCRIPT`.
+pub const SWIPE_DELTA_THRESHOLD: f64 = 38.0;
+/// A horizontal gesture must dominate the vertical axis by this factor so
+/// ordinary vertical scrolling never triggers navigation. Mirrored by
+/// `SWIPE_NAV_INIT_SCRIPT`.
+pub const SWIPE_AXIS_RATIO: f64 = 1.6;
+
+/// Outcome of evaluating one wheel event against the swipe-navigation guard.
+/// The injected `SWIPE_NAV_INIT_SCRIPT` mirrors this exact logic in JS; the
+/// Rust copy exists so the guard is unit-testable off-device.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SwipeGesture {
+    #[default]
+    None,
+    Back,
+    Forward,
+}
+
+/// Pure swipe-guard predicate: a gesture only navigates when the horizontal
+/// delta dominates both the threshold and the vertical axis, and the page
+/// cannot absorb the scroll in that direction (a non-horizontally-scrollable
+/// page like YouTube/Shorts counts as being at both edges, so any dominant
+/// horizontal swipe navigates instead of rubber-banding the screen).
+#[allow(dead_code)]
+pub fn swipe_gesture_for(
+    delta_x: f64,
+    delta_y: f64,
+    at_left_edge: bool,
+    at_right_edge: bool,
+) -> SwipeGesture {
+    if delta_x.abs() <= SWIPE_DELTA_THRESHOLD || delta_x.abs() <= delta_y.abs() * SWIPE_AXIS_RATIO {
+        return SwipeGesture::None;
+    }
+    if delta_x < 0.0 && at_left_edge {
+        SwipeGesture::Back
+    } else if delta_x > 0.0 && at_right_edge {
+        SwipeGesture::Forward
+    } else {
+        SwipeGesture::None
+    }
+}
+
+/// Two-finger trackpad swipe-to-navigate bridge injected into every child
+/// webview. A dominant horizontal wheel gesture at the horizontal scroll
+/// boundary (or on a page that cannot scroll horizontally at all, like
+/// YouTube and YouTube Shorts) triggers `history.back()` / `history.forward()`
+/// — which traverse SPA `pushState` entries — instead of rubber-banding the
+/// screen sideways. `overscroll-behavior-x: none` plus the capture of the
+/// gesture with `preventDefault` stop the horizontal page shift entirely.
+#[cfg(desktop)]
+const SWIPE_NAV_INIT_SCRIPT: &str = r#"
+(() => {
+  if (window.__parikaramSwipeNav) return;
+  window.__parikaramSwipeNav = true;
+  const THRESHOLD = 38;
+  const AXIS_RATIO = 1.6;
+  const COOLDOWN_MS = 700;
+  const DECAY_MS = 250;
+  try {
+    document.documentElement.style.overscrollBehaviorX = "none";
+  } catch (_) {}
+  let accX = 0;
+  let accY = 0;
+  let lastFire = 0;
+  let decayTimer = null;
+  const reset = () => { accX = 0; accY = 0; };
+  const scroller = () => document.scrollingElement || document.documentElement;
+  const canScrollX = () => {
+    const el = scroller();
+    return !!el && el.scrollWidth - el.clientWidth > 24;
+  };
+  const atLeftEdge = () => {
+    const el = scroller();
+    return !el || el.scrollLeft <= 1;
+  };
+  const atRightEdge = () => {
+    const el = scroller();
+    return !el || el.scrollLeft + el.clientWidth >= el.scrollWidth - 2;
+  };
+  const fire = (forward) => {
+    const now = Date.now();
+    if (now - lastFire < COOLDOWN_MS) return;
+    lastFire = now;
+    reset();
+    try {
+      if (forward) history.forward();
+      else history.back();
+    } catch (_) {}
+  };
+  window.addEventListener(
+    "wheel",
+    (event) => {
+      if (event.ctrlKey) { reset(); return; } // pinch-zoom, never navigate
+      const dx = event.deltaX || 0;
+      const dy = Math.abs(event.deltaY || 0);
+      // Dominant horizontal gesture only (mirrors swipe_gesture_for in Rust).
+      if (Math.abs(dx) <= THRESHOLD || Math.abs(dx) <= dy * AXIS_RATIO) { reset(); return; }
+      const scrollableX = canScrollX();
+      // Right swipe (deltaX < 0) at the left edge — or on a non-horizontally
+      // scrollable page — goes back; left swipe (deltaX > 0) at the right edge
+      // (or likewise on a non-scrollable page) goes forward.
+      const backOk = dx < 0 && (!scrollableX || atLeftEdge());
+      const forwardOk = dx > 0 && (!scrollableX || atRightEdge());
+      if (!backOk && !forwardOk) { reset(); return; }
+      accX += Math.abs(dx);
+      accY += dy;
+      if (accX >= THRESHOLD && accX > accY * AXIS_RATIO) {
+        event.preventDefault();
+        fire(!backOk);
+      }
+      if (decayTimer) clearTimeout(decayTimer);
+      decayTimer = setTimeout(reset, DECAY_MS);
+    },
+    { passive: false },
+  );
+})();
+"#;
+
+/// WebView2 `CanGoBack` / `CanGoForward` for one tab. Both are `Option` so
+/// an unavailable webview or a slow COM round-trip reports "unknown"
+/// (renderers keep the buttons enabled) instead of falsely "no history".
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryState {
+    pub can_go_back: Option<bool>,
+    pub can_go_forward: Option<bool>,
+}
+
+/// Payload of the `parikaram://history-changed` event emitted from WebView2's
+/// `HistoryChanged` handler, so the TopBar Back/Forward buttons reflect SPA
+/// `pushState` history (YouTube, YouTube Shorts) without polling.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryChangedPayload {
+    pub tab_id: String,
+    pub can_go_back: bool,
+    pub can_go_forward: bool,
+}
+
+/// Enables WebView2's native swipe navigation (`ICoreWebView2Settings6` on
+/// current Windows 11 runtimes) so the OS-level three-/four-finger and
+/// two-finger edge gestures navigate natively. Older runtimes simply keep
+/// the injected `SWIPE_NAV_INIT_SCRIPT` fallback.
+#[cfg(windows)]
+fn install_swipe_navigation(webview: &tauri::Webview) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings6;
+    use windows::core::Interface;
+
+    let _ = webview.with_webview(|platform| {
+        // SAFETY: `with_webview` runs on the UI thread that created these COM
+        // objects, which is the only thread allowed to touch them.
+        unsafe {
+            let Ok(core) = platform.controller().CoreWebView2() else {
+                return;
+            };
+            // `Settings()` lives on the base `ICoreWebView2` interface.
+            let Ok(settings) = core.Settings() else {
+                return;
+            };
+            if let Ok(settings6) = settings.cast::<ICoreWebView2Settings6>() {
+                if let Err(error) = settings6.SetIsSwipeNavigationEnabled(true) {
+                    eprintln!("[swipe] SetIsSwipeNavigationEnabled failed: {error}");
+                }
+            }
+        }
+    });
+}
+
+#[cfg(not(windows))]
+fn install_swipe_navigation(_webview: &tauri::Webview) {}
+
+/// Keeps the renderer's Back/Forward state honest on SPA-heavy sites: every
+/// WebView2 `HistoryChanged` event (which fires for `pushState`/`replaceState`
+/// entries too) re-reads the native `CanGoBack` / `CanGoForward` flags and
+/// pushes them to the shell, so the TopBar is never falsely disabled on
+/// YouTube or YouTube Shorts.
+#[cfg(windows)]
+fn install_history_watcher(app: &AppHandle, webview: &tauri::Webview, tab_id: &str) {
+    use tauri::Emitter;
+    use webview2_com::{HistoryChangedEventHandler, Microsoft::Web::WebView2::Win32::*};
+
+    // The COM handler must be `'static`, so the closure owns clones.
+    let app = app.clone();
+    let tab_id = tab_id.to_string();
+    let _ = webview.with_webview(move |platform| {
+        // SAFETY: `with_webview` runs on the UI thread that created these COM
+        // objects, which is the only thread allowed to touch them.
+        unsafe {
+            let Ok(core) = platform.controller().CoreWebView2() else {
+                return;
+            };
+            let core_for_handler = core.clone();
+            let handler = HistoryChangedEventHandler::create(Box::new(
+                move |_sender: Option<ICoreWebView2>, _args: Option<windows::core::IUnknown>| {
+                    let mut back = windows::core::BOOL::default();
+                    let mut forward = windows::core::BOOL::default();
+                    let can_back = core_for_handler
+                        .CanGoBack(&mut back)
+                        .map(|_| back.as_bool())
+                        .unwrap_or(false);
+                    let can_forward = core_for_handler
+                        .CanGoForward(&mut forward)
+                        .map(|_| forward.as_bool())
+                        .unwrap_or(false);
+                    let _ = app.emit(
+                        "parikaram://history-changed",
+                        HistoryChangedPayload {
+                            tab_id: tab_id.clone(),
+                            can_go_back: can_back,
+                            can_go_forward: can_forward,
+                        },
+                    );
+                    Ok(())
+                },
+            ));
+            // `HistoryChanged` lives on the base `ICoreWebView2` interface.
+            let mut token = 0i64;
+            if let Err(error) = core.add_HistoryChanged(&handler, &mut token) {
+                eprintln!("[history] failed to attach HistoryChanged watcher: {error}");
+            }
+        }
+    });
+}
+
+#[cfg(not(windows))]
+fn install_history_watcher(_app: &AppHandle, _webview: &tauri::Webview, _tab_id: &str) {}
+
 #[cfg(desktop)]
 pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
     use tauri::webview::WebviewBuilder;
@@ -939,7 +1232,11 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
         window_logical.1,
         snap.is_fullscreen,
     );
-    let (primary_rect, split_rect) = compute_pane_rects(&effective, snap.split_tab_id.is_some());
+    let (primary_rect, split_rect) = compute_pane_rects_with_orientation(
+        &effective,
+        snap.split_tab_id.is_some(),
+        snap.split_orientation,
+    );
 
     // Every webview of the active profile shares one data directory, so tabs see
     // each other's cookies, and no other profile can read them.
@@ -1032,6 +1329,8 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
                     // ad containers hidden, pre-roll/mid-roll ads muted,
                     // fast-forwarded and skipped).
                     .initialization_script(crate::adblock::ADBLOCK_COSMETIC_SCRIPT)
+                    // Two-finger trackpad swipe back/forward on SPA pages.
+                    .initialization_script(SWIPE_NAV_INIT_SCRIPT)
                     .on_navigation(track_tab_navigation(app.clone(), aid.clone()))
                     // Permissions are answered here, never by a native prompt.
                     .on_permission_request({
@@ -1070,6 +1369,8 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
                         crate::request_guard::install(app, &webview, aid);
                         install_context_menu(app, &webview);
                         install_fullscreen_watcher(app, &webview);
+                        install_history_watcher(app, &webview, aid);
+                        install_swipe_navigation(&webview);
                     }
                     Err(e) => eprintln!("Failed to add primary child webview {}: {}", label, e),
                 }
@@ -1116,6 +1417,8 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
                     // Brave-style cosmetic + player-ad neutralizer, same as
                     // the primary pane.
                     .initialization_script(crate::adblock::ADBLOCK_COSMETIC_SCRIPT)
+                    // Two-finger trackpad swipe back/forward on SPA pages.
+                    .initialization_script(SWIPE_NAV_INIT_SCRIPT)
                     .on_navigation(track_tab_navigation(app.clone(), sid.clone()))
                     .on_permission_request({
                         let handle = app.clone();
@@ -1152,6 +1455,8 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
                             crate::request_guard::install(app, &webview, sid);
                             install_context_menu(app, &webview);
                             install_fullscreen_watcher(app, &webview);
+                            install_history_watcher(app, &webview, sid);
+                            install_swipe_navigation(&webview);
                         }
                         Err(e) => {
                             eprintln!("Failed to add split child webview tab-{}: {}", sid, e)
@@ -1414,6 +1719,7 @@ pub async fn set_split_tabs(
     app: AppHandle,
     state: tauri::State<'_, BrowserState>,
     secondary_tab_id: Option<String>,
+    orientation: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let mut inner = state.0.lock().map_err(|e| e.to_string())?;
     if let Some(ref sid) = secondary_tab_id {
@@ -1425,6 +1731,9 @@ pub async fn set_split_tabs(
             tab.last_active_at = crate::store::chrono_utc_ms();
         }
     }
+    // `orientation` is optional so older renderers (and the split-exit calls)
+    // keep working: a missing value falls back to Side-by-Side.
+    inner.split_orientation = parse_split_orientation(orientation.as_deref());
     inner.split_tab_id = secondary_tab_id;
     drop(inner);
     sync_and_snapshot!(&app, &state)
@@ -1491,6 +1800,23 @@ pub async fn go_back_tab(
     state: tauri::State<'_, BrowserState>,
     tab_id: String,
 ) -> Result<serde_json::Value, String> {
+    // WebView2's native `GoBack` traverses the full session history — both
+    // document navigations and SPA `history.pushState` entries (YouTube,
+    // YouTube Shorts) — so the TopBar Back button works on pushState routes
+    // instead of only full navigations.
+    #[cfg(windows)]
+    if let Some(wv) = app.get_webview(&format!("tab-{}", tab_id)) {
+        let _ = wv.with_webview(|platform| {
+            // SAFETY: `with_webview` runs on the UI thread that created these
+            // COM objects, which is the only thread allowed to touch them.
+            unsafe {
+                if let Ok(core) = platform.controller().CoreWebView2() {
+                    let _ = core.GoBack();
+                }
+            }
+        });
+    }
+    #[cfg(not(windows))]
     #[cfg(desktop)]
     if let Some(wv) = app.get_webview(&format!("tab-{}", tab_id)) {
         let _ = wv.eval("history.back()");
@@ -1504,11 +1830,74 @@ pub async fn go_forward_tab(
     state: tauri::State<'_, BrowserState>,
     tab_id: String,
 ) -> Result<serde_json::Value, String> {
+    // Native `GoForward`, same pushState-aware traversal as `go_back_tab`.
+    #[cfg(windows)]
+    if let Some(wv) = app.get_webview(&format!("tab-{}", tab_id)) {
+        let _ = wv.with_webview(|platform| {
+            // SAFETY: `with_webview` runs on the UI thread that created these
+            // COM objects, which is the only thread allowed to touch them.
+            unsafe {
+                if let Ok(core) = platform.controller().CoreWebView2() {
+                    let _ = core.GoForward();
+                }
+            }
+        });
+    }
+    #[cfg(not(windows))]
     #[cfg(desktop)]
     if let Some(wv) = app.get_webview(&format!("tab-{}", tab_id)) {
         let _ = wv.eval("history.forward()");
     }
     serde_json::to_value(state.snapshot()).map_err(|e| e.to_string())
+}
+
+/// Reads WebView2's native `CanGoBack` / `CanGoForward` for one tab so the
+/// TopBar Back/Forward buttons are never falsely disabled on YouTube or
+/// YouTube Shorts. `None` means "unknown" (no webview yet or the COM
+/// round-trip timed out) and keeps the buttons enabled.
+#[tauri::command]
+pub async fn get_history_state(app: AppHandle, tab_id: String) -> Result<HistoryState, String> {
+    #[cfg(windows)]
+    {
+        if let Some(wv) = app.get_webview(&format!("tab-{}", tab_id)) {
+            let (sender, receiver) = tokio::sync::oneshot::channel::<HistoryState>();
+            // The `with_webview` closure is a plain `FnOnce`, so the sender is
+            // taken out of a shared slot on the (single) invocation.
+            let sender = std::sync::Arc::new(Mutex::new(Some(sender)));
+            let sender_slot = sender.clone();
+            let _ = wv.with_webview(move |platform| {
+                let state = unsafe {
+                    platform.controller().CoreWebView2().ok().map(|core| {
+                        let mut back = windows::core::BOOL::default();
+                        let mut forward = windows::core::BOOL::default();
+                        HistoryState {
+                            can_go_back: core.CanGoBack(&mut back).map(|_| back.as_bool()).ok(),
+                            can_go_forward: core
+                                .CanGoForward(&mut forward)
+                                .map(|_| forward.as_bool())
+                                .ok(),
+                        }
+                    })
+                };
+                if let Some(state) = state {
+                    if let Ok(mut slot) = sender_slot.lock() {
+                        if let Some(channel) = slot.take() {
+                            let _ = channel.send(state);
+                        }
+                    }
+                }
+            });
+            return Ok(
+                match tokio::time::timeout(std::time::Duration::from_millis(400), receiver).await {
+                    Ok(Ok(state)) => state,
+                    _ => HistoryState::default(),
+                },
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = &app;
+    Ok(HistoryState::default())
 }
 
 #[tauri::command]
@@ -2115,5 +2504,108 @@ mod tests {
         assert!(!is_openable_tab_url(
             "data:text/html,<script>alert(1)</script>"
         ));
+    }
+
+    #[test]
+    fn test_parse_split_orientation_tolerant() {
+        assert_eq!(
+            parse_split_orientation(Some("vertical")),
+            SplitOrientation::Vertical
+        );
+        assert_eq!(
+            parse_split_orientation(Some("  VERTICAL  ")),
+            SplitOrientation::Vertical
+        );
+        assert_eq!(
+            parse_split_orientation(Some("horizontal")),
+            SplitOrientation::Horizontal
+        );
+        // Missing or unknown values fall back to Side-by-Side so older
+        // renderers that never send the field keep working.
+        assert_eq!(parse_split_orientation(None), SplitOrientation::Horizontal);
+        assert_eq!(
+            parse_split_orientation(Some("diagonal")),
+            SplitOrientation::Horizontal
+        );
+        assert_eq!(SplitOrientation::default(), SplitOrientation::Horizontal);
+    }
+
+    #[test]
+    fn test_compute_pane_rects_vertical_top_bottom() {
+        let vp = ViewportBounds {
+            x: 0.0,
+            y: 0.0,
+            width: 1360.0,
+            height: 860.0,
+        };
+        // Without a split the viewport is returned unchanged.
+        let (only, none) =
+            compute_pane_rects_with_orientation(&vp, false, SplitOrientation::Vertical);
+        assert_eq!(only, vp);
+        assert!(none.is_none());
+        // Top-Bottom: two 50% rows separated by a 4px divider gap.
+        let (top, bottom) =
+            compute_pane_rects_with_orientation(&vp, true, SplitOrientation::Vertical);
+        assert!((top.height - 428.0).abs() < f64::EPSILON);
+        assert_eq!(top.width, 1360.0);
+        assert_eq!(top.x, 0.0);
+        assert_eq!(top.y, 0.0);
+        let bottom = bottom.expect("vertical split has a bottom pane");
+        assert_eq!(bottom.x, 0.0);
+        assert!((bottom.y - 432.0).abs() < f64::EPSILON);
+        assert_eq!(bottom.width, 1360.0);
+        assert!((bottom.height - 428.0).abs() < f64::EPSILON);
+        // Panes + gap exactly cover the viewport height.
+        assert!((top.height + 4.0 + bottom.height - 860.0).abs() < f64::EPSILON);
+        // Horizontal orientation is unchanged (Side-by-Side).
+        let (left, right) =
+            compute_pane_rects_with_orientation(&vp, true, SplitOrientation::Horizontal);
+        assert!((left.width - 678.0).abs() < f64::EPSILON);
+        assert_eq!(left.height, 860.0);
+        let right = right.unwrap();
+        assert_eq!(right.x, 682.0);
+        assert_eq!(right.height, 860.0);
+    }
+
+    #[test]
+    fn test_swipe_gesture_guard_logic() {
+        // Dominant left swipe (deltaX < 0) at the left edge goes back.
+        assert_eq!(
+            swipe_gesture_for(-50.0, 0.0, true, true),
+            SwipeGesture::Back
+        );
+        // Dominant right swipe (deltaX > 0) at the right edge goes forward.
+        assert_eq!(
+            swipe_gesture_for(50.0, 0.0, false, true),
+            SwipeGesture::Forward
+        );
+        // Below the 38px accumulation threshold never navigates.
+        assert_eq!(swipe_gesture_for(10.0, 0.0, true, true), SwipeGesture::None);
+        // Vertical scrolling is never treated as a navigation gesture.
+        assert_eq!(
+            swipe_gesture_for(50.0, 40.0, true, true),
+            SwipeGesture::None
+        );
+        // A back swipe mid-scroll (not at the left edge, page scrolls
+        // horizontally) is absorbed by the page instead of navigating.
+        assert_eq!(
+            swipe_gesture_for(-50.0, 0.0, false, false),
+            SwipeGesture::None
+        );
+        // A forward swipe mid-scroll likewise does not navigate.
+        assert_eq!(
+            swipe_gesture_for(50.0, 0.0, false, false),
+            SwipeGesture::None
+        );
+        // A non-horizontally-scrollable page (YouTube/Shorts) counts as being
+        // at both edges, so any dominant horizontal swipe navigates.
+        assert_eq!(
+            swipe_gesture_for(-60.0, 5.0, true, true),
+            SwipeGesture::Back
+        );
+        assert_eq!(
+            swipe_gesture_for(60.0, 5.0, true, true),
+            SwipeGesture::Forward
+        );
     }
 }

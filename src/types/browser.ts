@@ -26,15 +26,36 @@ export interface ViewportBounds {
   height: number;
 }
 
+/** Split-view layout: `horizontal` = Side-by-Side, `vertical` = Top-Bottom. */
+export type SplitOrientation = "horizontal" | "vertical";
+
 export interface BrowserSnapshot {
   spaces: Space[];
   active_space_id: string;
   tabs: TabInfo[];
   active_tab_id: string | null;
   split_tab_id: string | null;
+  /** Layout of the split panes; only meaningful while `split_tab_id` is set. */
+  split_orientation: SplitOrientation;
   viewport: ViewportBounds;
   overlay_hidden: boolean;
   is_fullscreen: boolean;
+}
+
+/**
+ * WebView2 `CanGoBack` / `CanGoForward` for one tab. `null` means "unknown"
+ * (no webview yet or a slow COM round-trip) and keeps the buttons enabled.
+ */
+export interface HistoryState {
+  canGoBack: boolean | null;
+  canGoForward: boolean | null;
+}
+
+/** Payload of the `parikaram://history-changed` event from WebView2. */
+export interface HistoryChangedPayload {
+  tabId: string;
+  canGoBack: boolean;
+  canGoForward: boolean;
 }
 
 /** Reply from `find_in_page`: -1 means the page did not answer in time. */

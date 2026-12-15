@@ -59,6 +59,7 @@ pub fn run() {
                 tabs: Vec::new(),
                 active_tab_id: None,
                 split_tab_id: None,
+                split_orientation: browser::SplitOrientation::default(),
                 viewport: browser::ViewportBounds {
                     x: 0.0,
                     y: 0.0,
@@ -185,6 +186,7 @@ pub fn run() {
             browser::reload_tab,
             browser::go_back_tab,
             browser::go_forward_tab,
+            browser::get_history_state,
             browser::find_in_page,
             browser::clear_find_in_page,
             browser::sleep_tab,
