@@ -543,11 +543,73 @@ const NEW_TAB_CLICK_SCRIPT: &str = r#"
 })();
 "#;
 
+/// Pure state transition behind `open_url_in_new_tab_from_webview`: clears the
+/// active flag on the current tab, appends a new tab into the active Space and
+/// makes it the active tab. Holds no locks, performs no I/O and creates no
+/// WebView, so the caller's mutex guard is always dropped before any UI work
+/// begins.
+#[cfg(desktop)]
+fn create_tab_in_inner_state(inner: &mut BrowserInner, url: String) -> String {
+    // Normalize: stray whitespace from COM string marshalling must never end up
+    // in the persisted URL.
+    let target_url = url.trim().to_string();
+    for t in &mut inner.tabs {
+        t.is_active = false;
+    }
+    let tab_id = uuid::Uuid::new_v4().to_string();
+    let space_id = inner.active_space_id.clone();
+    inner.tabs.push(TabInfo {
+        id: tab_id.clone(),
+        space_id,
+        title: "New Tab".to_string(),
+        url: target_url,
+        pinned: false,
+        is_active: true,
+        is_loading: false,
+        last_active_at: crate::store::chrono_utc_ms(),
+        is_sleeping: false,
+    });
+    inner.active_tab_id = Some(tab_id.clone());
+    tab_id
+}
+
+/// Schedules `open_url_in_new_tab_from_webview` OFF the calling thread's
+/// synchronous stack. WebView2 raises `CustomItemSelected` (context menu) and
+/// `NewWindowRequested` (new window) on the main Windows STA UI thread while
+/// its native modal COM call is still on the call stack; creating a WebView
+/// (`WebviewBuilder::build()` / `add_child`) from inside that callback
+/// re-enters WebView2's message pump and deadlocks the UI thread. This helper
+/// therefore validates the URL, hops onto the async runtime, sleeps briefly so
+/// the COM callback can fully unwind and dismiss its menu, and only then
+/// re-dispatches the tab creation onto the main thread.
+#[cfg(desktop)]
+pub fn schedule_open_url_in_new_tab(app: &AppHandle, url: String) {
+    if !is_openable_tab_url(&url) {
+        return;
+    }
+    let app_for_spawn = app.clone();
+    // The JoinHandle is intentionally dropped: the task runs to completion on
+    // the async runtime regardless of whether anyone awaits it.
+    std::mem::drop(tauri::async_runtime::spawn(async move {
+        // Yield long enough for the WebView2 COM callback that invoked us to
+        // return `Ok(())` and tear down its modal context menu.
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        let app_inner = app_for_spawn.clone();
+        let _ = app_for_spawn.run_on_main_thread(move || {
+            open_url_in_new_tab_from_webview(&app_inner, url);
+        });
+    }));
+}
+
 /// Opens `url` as a new tab in the active Space — the same state transition the
 /// `create_tab` command performs — then pushes the refreshed snapshot to the
 /// renderer. Called from the new-window router, the WebView2 context menu and
 /// the injected click script, none of which run inside Tauri's command layer,
 /// so every piece of state is fetched from the app handle instead of injected.
+///
+/// IMPORTANT: never call this synchronously from inside a WebView2 COM callback
+/// (`CustomItemSelected` / `on_new_window`); those go through
+/// [`schedule_open_url_in_new_tab`] instead, or the STA UI thread deadlocks.
 #[cfg(desktop)]
 pub fn open_url_in_new_tab_from_webview(app: &AppHandle, url: String) {
     use tauri::Emitter;
@@ -570,30 +632,16 @@ pub fn open_url_in_new_tab_from_webview(app: &AppHandle, url: String) {
         }
     }
 
-    let tab_id = uuid::Uuid::new_v4().to_string();
+    // The BrowserState guard is scoped strictly to the mutation: it is dropped
+    // before SQLite persistence, `sync_native_webviews` (which builds WebViews)
+    // and the `tabs-updated` emit, so no lock is ever held across I/O or
+    // WebView creation.
     {
         let Ok(mut inner) = state.0.lock() else {
             eprintln!("[new-tab] browser state poisoned; dropped popup");
             return;
         };
-        for t in &mut inner.tabs {
-            if t.is_active {
-                t.is_active = false;
-            }
-        }
-        let space_id = inner.active_space_id.clone();
-        inner.tabs.push(TabInfo {
-            id: tab_id.clone(),
-            space_id,
-            title: "New Tab".to_string(),
-            url: target_url,
-            pinned: false,
-            is_active: true,
-            is_loading: false,
-            last_active_at: crate::store::chrono_utc_ms(),
-            is_sleeping: false,
-        });
-        inner.active_tab_id = Some(tab_id);
+        create_tab_in_inner_state(&mut inner, target_url);
     }
 
     if let Some(store) = app.try_state::<crate::store::StoreState>() {
@@ -693,7 +741,11 @@ fn install_context_menu(app: &AppHandle, webview: &tauri::Webview) {
                     let select_handler = CustomItemSelectedEventHandler::create(Box::new(
                         move |_item: Option<ICoreWebView2ContextMenuItem>,
                               _user: Option<windows::core::IUnknown>| {
-                            open_url_in_new_tab_from_webview(&selected_app, selected_url.clone());
+                            // Defer the tab creation: building a WebView
+                            // synchronously inside this COM callback re-enters
+                            // WebView2's message pump and freezes the STA UI
+                            // thread while the context menu modal is still up.
+                            schedule_open_url_in_new_tab(&selected_app, selected_url.clone());
                             Ok(())
                         },
                     ));
@@ -993,9 +1045,10 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
                     .on_new_window({
                         let handle = app.clone();
                         move |url: tauri::Url, _features: tauri::webview::NewWindowFeatures| {
-                            if is_openable_tab_url(url.as_str()) {
-                                open_url_in_new_tab_from_webview(&handle, url.to_string());
-                            }
+                            // Deferred dispatch (see `schedule_open_url_in_new_tab`):
+                            // this fires inside WebView2's NewWindowRequested COM
+                            // callback on the STA UI thread.
+                            schedule_open_url_in_new_tab(&handle, url.to_string());
                             tauri::webview::NewWindowResponse::Deny
                         }
                     });
@@ -1072,9 +1125,10 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
                     .on_new_window({
                         let handle = app.clone();
                         move |url: tauri::Url, _features: tauri::webview::NewWindowFeatures| {
-                            if is_openable_tab_url(url.as_str()) {
-                                open_url_in_new_tab_from_webview(&handle, url.to_string());
-                            }
+                            // Deferred dispatch (see `schedule_open_url_in_new_tab`):
+                            // this fires inside WebView2's NewWindowRequested COM
+                            // callback on the STA UI thread.
+                            schedule_open_url_in_new_tab(&handle, url.to_string());
                             tauri::webview::NewWindowResponse::Deny
                         }
                     });
@@ -1992,6 +2046,52 @@ mod tests {
         // stored bounds instead of collapsing the panes to zero.
         let fallback = compute_effective_viewport_bounds(&stored, 0.0, 0.0, true);
         assert_eq!(fallback, stored);
+    }
+
+    #[test]
+    fn open_url_in_new_tab_state_transition() {
+        // Verifies the exact state mutation `open_url_in_new_tab_from_webview`
+        // performs, extracted into a pure helper so it can be tested without a
+        // running app: tab creation, active-tab switch in the active space,
+        // URL normalization, and a cleanly released BrowserState lock.
+        let state = BrowserState::default();
+        let before: Vec<String> = state
+            .snapshot()
+            .tabs
+            .iter()
+            .filter(|t| t.is_active)
+            .map(|t| t.id.clone())
+            .collect();
+
+        let tab_id = {
+            let mut inner = state.0.lock().unwrap();
+            create_tab_in_inner_state(&mut inner, "  https://example.com/page?q=1  ".to_string())
+        };
+        // The guard is dropped at the end of the block above — before any UI
+        // work. Re-acquiring the lock here must succeed immediately, proving no
+        // guard leaked and the state is mutation-ready for the next call.
+        let inner = state.0.lock().unwrap();
+        let tab = inner
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .expect("new tab was created");
+        // URL normalization: surrounding whitespace is trimmed.
+        assert_eq!(tab.url, "https://example.com/page?q=1");
+        assert_eq!(tab.title, "New Tab");
+        assert!(!tab.pinned);
+        assert!(tab.is_active);
+        // The tab lands in the active Space and becomes the active tab.
+        assert_eq!(tab.space_id, inner.active_space_id);
+        assert_eq!(inner.active_tab_id.as_deref(), Some(tab_id.as_str()));
+        // Exactly one tab is active: the previous one was deactivated.
+        let active: Vec<&TabInfo> = inner.tabs.iter().filter(|t| t.is_active).collect();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].id, tab_id);
+        for old in &before {
+            let t = inner.tabs.iter().find(|t| &t.id == old).unwrap();
+            assert!(!t.is_active);
+        }
     }
 
     #[test]
