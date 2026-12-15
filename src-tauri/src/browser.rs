@@ -786,6 +786,35 @@ fn create_tab_in_inner_state(inner: &mut BrowserInner, url: String) -> String {
     tab_id
 }
 
+/// Recent foreground-tab open requests: (URL, monotonic time). WebView2
+/// delivers one `NewWindowRequested` to every registered handler - both
+/// wry's deferred Tauri adapter (feeding `on_new_window`) and
+/// Parikaram's direct handler (`install_direct_new_window_handler`) - so
+/// the same popup would otherwise schedule the same tab twice. Identical
+/// URLs requested within `NEW_TAB_DEDUP_WINDOW` are collapsed.
+#[cfg(desktop)]
+static RECENT_TAB_OPENS: Mutex<Vec<(String, std::time::Instant)>> = Mutex::new(Vec::new());
+#[cfg(desktop)]
+const NEW_TAB_DEDUP_WINDOW: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// Pure dedup check: records `url` and returns `true` when an identical URL
+/// was already recorded within `window` of `now`. Stale entries are pruned
+/// in place.
+#[cfg(desktop)]
+fn is_duplicate_recent_tab_open(
+    recent: &mut Vec<(String, std::time::Instant)>,
+    url: &str,
+    now: std::time::Instant,
+    window: std::time::Duration,
+) -> bool {
+    recent.retain(|(_, at)| now.saturating_duration_since(*at) < window);
+    if recent.iter().any(|(u, _)| u.as_str() == url) {
+        return true;
+    }
+    recent.push((url.to_string(), now));
+    false
+}
+
 /// Schedules `open_url_in_new_tab_from_webview` OFF the calling thread's
 /// synchronous stack. WebView2 raises `CustomItemSelected` (context menu) and
 /// `NewWindowRequested` (new window) on the main Windows STA UI thread while
@@ -799,6 +828,19 @@ fn create_tab_in_inner_state(inner: &mut BrowserInner, url: String) -> String {
 pub fn schedule_open_url_in_new_tab(app: &AppHandle, url: String) {
     if !is_openable_tab_url(&url) {
         return;
+    }
+    {
+        // Poison-tolerant: a panicked opener must not wedge popup routing.
+        let mut recent = RECENT_TAB_OPENS.lock().unwrap_or_else(|e| e.into_inner());
+        if is_duplicate_recent_tab_open(
+            &mut recent,
+            &url,
+            std::time::Instant::now(),
+            NEW_TAB_DEDUP_WINDOW,
+        ) {
+            eprintln!("[new-tab] duplicate open within dedup window; collapsed: {url}");
+            return;
+        }
     }
     let app_for_spawn = app.clone();
     // The JoinHandle is intentionally dropped: the task runs to completion on
@@ -1341,13 +1383,22 @@ const SHORTS_SPACEBAR_INIT_SCRIPT: &str = r##"
 /// account" targets (`accounts.google.com/AddSession`, `AccountChooser`,
 /// `ServiceLogin`, â€¦) inside hidden iframes: no `NewWindowRequested` ever
 /// fires for them, so the sign-in UI is invisible and multi-account login
-/// silently fails. Three escape layers:
+/// silently fails. Escape layers:
+/// 0. on top-level `*.google.com` pages (mail / drive / calendar / docs),
+///    `window.open` and `HTMLAnchorElement.prototype.click` are wrapped so
+///    programmatic `accounts.google.com` auth opens navigate visibly via
+///    `window.location.assign` instead of spawning an invisible popup;
 /// 1. an iframe that itself navigated to an `accounts.google.com` auth URL
 ///    re-requests it via `window.open`, so the new-window router promotes
 ///    it to a visible foreground tab;
 /// 2. inside `ogs.google.com` switcher frames, `window.open` is wrapped so
-///    auth URLs are re-issued as plain `window.open` calls (routed through
-///    `on_new_window` -> foreground tab) instead of failing silently;
+///    auth URLs are re-issued as native `window.open` calls with the URL
+///    resolved against the frame's own location - WebView2 then raises
+///    `NewWindowRequested`, which `install_direct_new_window_handler`
+///    catches synchronously and routes to a visible foreground tab.
+///    Top-frame navigation is NEVER used in these sandboxed frames (they
+///    lack `allow-top-navigation`, so a cross-origin top navigation throws
+///    a `SecurityError`);
 /// 3. `<form target="_blank">` submits aimed at `accounts.google.com` are
 ///    retargeted to `_top` so `AddSession` / `AccountChooser` navigate
 ///    visibly. Every tab shares the profile `data_directory` cookie jar and
@@ -1357,8 +1408,6 @@ const AUTH_IFRAME_ESCAPE_INIT_SCRIPT: &str = r##"
 (() => {
   if (window.__parikaramAuthEscape) return;
   window.__parikaramAuthEscape = true;
-  // Only embedded frames matter; top-level pages are already visible.
-  if (window === window.top) return;
   const AUTH_PATH = /\/(AddSession|AccountChooser|ServiceLogin|InteractiveLogin|SignOutOptions|Logout|o\/oauth2\/|signin\/v2)/i;
   const isAuthUrl = (raw) => {
     try {
@@ -1372,6 +1421,53 @@ const AUTH_IFRAME_ESCAPE_INIT_SCRIPT: &str = r##"
   try {
     href = window.location.href;
   } catch (_) {
+    return;
+  }
+  // 0) Top-level *.google.com pages (mail / drive / calendar / docs):
+  // "Sign in" / "Add another account" clicks can call window.open(...) or
+  // click a detached <a target="_blank"> pointing at accounts.google.com.
+  // Parikaram's child webviews have no browser popup shell, so intercept
+  // both and navigate visibly in this same tab (same cookie jar).
+  if (window === window.top) {
+    let isGoogle = false;
+    try {
+      isGoogle = /(^|\.)google\.com$/i.test(window.location.hostname);
+    } catch (_) {}
+    if (isGoogle) {
+      const nativeOpen = window.open.bind(window);
+      try {
+        window.open = function () {
+          const raw = arguments.length > 0 ? arguments[0] : null;
+          if (raw != null && isAuthUrl(raw)) {
+            try {
+              window.location.assign(new URL(String(raw), window.location.href).href);
+            } catch (_) {
+              nativeOpen(String(raw), "_blank");
+            }
+            return null;
+          }
+          return nativeOpen.apply(window, arguments);
+        };
+      } catch (_) {}
+      const nativeAnchorClick = HTMLAnchorElement.prototype.click;
+      try {
+        HTMLAnchorElement.prototype.click = function () {
+          let target = "";
+          try {
+            target = String(this.getAttribute ? this.getAttribute("target") || "" : "").toLowerCase();
+          } catch (_) {}
+          if (target !== "" && target !== "_self" && isAuthUrl(this.href || "")) {
+            try {
+              window.location.assign(new URL(String(this.href), window.location.href).href);
+            } catch (_) {
+              nativeAnchorClick.apply(this, arguments);
+            }
+            return;
+          }
+          return nativeAnchorClick.apply(this, arguments);
+        };
+      } catch (_) {}
+    }
     return;
   }
   // 1) This iframe itself navigated to a Google multi-account auth URL
@@ -1395,9 +1491,13 @@ const AUTH_IFRAME_ESCAPE_INIT_SCRIPT: &str = r##"
   }
   // 2) Google One-Bar account switcher iframe (ogs.google.com): wrap
   // window.open so any auth URL the switcher opens (AddSession /
-  // AccountChooser / ServiceLogin) is re-issued as a plain window.open,
-  // which on_new_window promotes to a foreground tab sharing the profile
-  // cookie jar instead of failing silently inside the cross-origin frame.
+  // AccountChooser / ServiceLogin) is re-issued as a native window.open
+  // with the URL resolved against the frame's own location. WebView2 then
+  // raises NewWindowRequested synchronously, which
+  // install_direct_new_window_handler turns into a visible foreground tab
+  // sharing the profile cookie jar. Top-frame navigation is NEVER used in
+  // this sandboxed frame: the iframe lacks allow-top-navigation, so a
+  // cross-origin top navigation throws a SecurityError.
   let onSwitcher = false;
   try {
     onSwitcher = /(^|\.)ogs\.google\.com$/i.test(window.location.hostname);
@@ -1408,7 +1508,11 @@ const AUTH_IFRAME_ESCAPE_INIT_SCRIPT: &str = r##"
     window.open = function () {
       const raw = arguments.length > 0 ? arguments[0] : null;
       if (raw != null && isAuthUrl(raw)) {
-        nativeOpen(String(raw), "_blank");
+        let resolved = String(raw);
+        try {
+          resolved = new URL(String(raw), window.location.href).href;
+        } catch (_) {}
+        nativeOpen(resolved, "_blank");
         return null;
       }
       return nativeOpen.apply(window, arguments);
@@ -1520,6 +1624,86 @@ fn install_history_watcher(app: &AppHandle, webview: &tauri::Webview, tab_id: &s
 
 #[cfg(not(windows))]
 fn install_history_watcher(_app: &AppHandle, _webview: &tauri::Webview, _tab_id: &str) {}
+
+/// Attaches Parikaram's own synchronous `ICoreWebView2::NewWindowRequested`
+/// handler to a child webview.
+///
+/// wry's handler (which feeds Tauri's `on_new_window`) defers popup
+/// handling onto the message pump via `GetDeferral` + `dispatch_handler`;
+/// popups triggered from sandboxed `ogs.google.com` One-Bar iframes
+/// (postMessage -> `window.open` / detached `<a target="_blank">` click)
+/// can be silently dropped in that deferred chain, leaving "Sign in" /
+/// "Add another account" invisible. This direct handler runs synchronously
+/// inside the COM callback: for EVERY http(s) URL - regardless of
+/// `IsUserInitiated` - it marks the event handled (an unhandled
+/// NewWindowRequested would orphan the popup: Parikaram's child webviews
+/// have no browser-chrome popup shell) and schedules a visible foreground
+/// Parikaram tab sharing the profile `data_directory` cookie jar.
+///
+/// WebView2 delivers one event to every registered handler, so wry's
+/// deferred path also still runs; `schedule_open_url_in_new_tab`
+/// collapses identical URLs within a short window, so the tab opens
+/// exactly once.
+#[cfg(windows)]
+fn install_direct_new_window_handler(app: &AppHandle, webview: &tauri::Webview) {
+    use webview2_com::{
+        take_pwstr,
+        Microsoft::Web::WebView2::Win32::{
+            ICoreWebView2, ICoreWebView2NewWindowRequestedEventArgs,
+        },
+        NewWindowRequestedEventHandler,
+    };
+    use windows::core::PWSTR;
+
+    // The COM handler must be `'static`, so the closure owns a clone.
+    let app = app.clone();
+    let _ = webview.with_webview(move |platform| {
+        // SAFETY: `with_webview` runs on the UI thread that created these COM
+        // objects, which is the only thread allowed to touch them.
+        unsafe {
+            let Ok(core) = platform.controller().CoreWebView2() else {
+                return;
+            };
+            let app_for_handler = app.clone();
+            let handler = NewWindowRequestedEventHandler::create(Box::new(
+                move |_sender: Option<ICoreWebView2>,
+                      args: Option<ICoreWebView2NewWindowRequestedEventArgs>| {
+                    let Some(args) = args else {
+                        return Ok(());
+                    };
+                    let mut uri = PWSTR::null();
+                    if args.Uri(&mut uri).is_err() {
+                        // Even without a URL, suppress the orphaned native
+                        // popup: child webviews have no popup shell.
+                        let _ = args.SetHandled(true);
+                        return Ok(());
+                    }
+                    let uri_string = take_pwstr(uri);
+                    // Every http(s) popup - Google `AddSession` /
+                    // `AccountChooser` multi-account auth included - becomes
+                    // a visible foreground tab. Never leave the event
+                    // unhandled: WebView2 would try to spawn a native popup
+                    // window that this child-webview host cannot display.
+                    if is_openable_tab_url(&uri_string) {
+                        eprintln!("[new-window] direct handler -> foreground tab: {uri_string}");
+                        schedule_open_url_in_new_tab(&app_for_handler, uri_string);
+                    }
+                    let _ = args.SetHandled(true);
+                    Ok(())
+                },
+            ));
+            let mut token = 0i64;
+            if let Err(error) = core.add_NewWindowRequested(&handler, &mut token) {
+                eprintln!(
+                    "[new-window] failed to attach direct NewWindowRequested handler: {error}"
+                );
+            }
+        }
+    });
+}
+
+#[cfg(not(windows))]
+fn install_direct_new_window_handler(_app: &AppHandle, _webview: &tauri::Webview) {}
 
 #[cfg(desktop)]
 pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
@@ -1742,6 +1926,10 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
                         install_fullscreen_watcher(app, &webview);
                         install_history_watcher(app, &webview, aid);
                         install_swipe_navigation(&webview);
+                        // Synchronous NewWindowRequested interceptor: catches
+                        // sandboxed `ogs.google.com` switcher popups that wry's
+                        // deferred path drops, and routes them to foreground tabs.
+                        install_direct_new_window_handler(app, &webview);
                     }
                     Err(e) => eprintln!("Failed to add primary child webview {}: {}", label, e),
                 }
@@ -1866,6 +2054,9 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
                             install_fullscreen_watcher(app, &webview);
                             install_history_watcher(app, &webview, sid);
                             install_swipe_navigation(&webview);
+                            // Same synchronous NewWindowRequested interceptor
+                            // as the primary pane.
+                            install_direct_new_window_handler(app, &webview);
                         }
                         Err(e) => {
                             eprintln!("Failed to add split child webview tab-{}: {}", sid, e)
@@ -2915,10 +3106,11 @@ mod tests {
 
     #[test]
     fn test_auth_iframe_escape_script_guards() {
-        // The escape script must only run inside embedded frames, only match
-        // accounts.google.com multi-account auth paths, and re-request the
-        // URL via window.open so the new-window router promotes it to a
-        // foreground tab.
+        // The escape script must match only accounts.google.com multi-account
+        // auth paths, re-request iframe-navigated URLs via window.open so the
+        // new-window router promotes them to a foreground tab, intercept
+        // top-level *.google.com window.open / anchor clicks, and NEVER touch
+        // top-frame navigation from sandboxed subframes.
         assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("window === window.top"));
         assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("accounts\\.google\\.com"));
         assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("AddSession"));
@@ -2933,6 +3125,54 @@ mod tests {
         // <form target="_blank"> submits aimed at accounts.google.com are
         // retargeted to _top so AddSession / AccountChooser navigate visibly.
         assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("form.target = \"_top\""));
+        // Top-level *.google.com pages wrap window.open AND anchor clicks so
+        // programmatic auth opens navigate visibly in the same tab.
+        assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("google\\.com"));
+        assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("HTMLAnchorElement.prototype.click"));
+        assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("location.assign"));
+        // Sandboxed ogs.google.com frames lack allow-top-navigation: any
+        // top-frame navigation attempt from the script would throw a
+        // SecurityError, so it must never appear.
+        assert!(!AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("window.top.location"));
+    }
+
+    #[test]
+    fn test_duplicate_recent_tab_open_collapses_same_url() {
+        // WebView2 delivers one NewWindowRequested to every registered
+        // handler (wry's deferred Tauri adapter AND the direct handler), so
+        // identical URLs must collapse within the dedup window and re-open
+        // after it expires.
+        let mut recent: Vec<(String, std::time::Instant)> = Vec::new();
+        let now = std::time::Instant::now();
+        let window = std::time::Duration::from_millis(1500);
+        let url = "https://accounts.google.com/AddSession?continue=x";
+        // First request is recorded and opens.
+        assert!(!is_duplicate_recent_tab_open(&mut recent, url, now, window));
+        // Identical URL within the window is collapsed.
+        assert!(is_duplicate_recent_tab_open(
+            &mut recent,
+            url,
+            now + std::time::Duration::from_millis(100),
+            window
+        ));
+        // A different URL still opens.
+        assert!(!is_duplicate_recent_tab_open(
+            &mut recent,
+            "https://mail.google.com/",
+            now + std::time::Duration::from_millis(100),
+            window
+        ));
+        // After the window expires, the same URL opens again and the stale
+        // entries are pruned.
+        let later = now + std::time::Duration::from_millis(2000);
+        assert!(!is_duplicate_recent_tab_open(
+            &mut recent,
+            url,
+            later,
+            window
+        ));
+        // Both stale entries (0ms and 100ms) were pruned; only the fresh one remains.
+        assert_eq!(recent.len(), 1);
     }
 
     #[test]
