@@ -1357,17 +1357,80 @@ const AUTH_IFRAME_ESCAPE_INIT_SCRIPT: &str = r##"
 (() => {
   if (window.__parikaramAuthEscape) return;
   window.__parikaramAuthEscape = true;
-  // Only embedded frames matter; top-level pages are already visible.
-  if (window === window.top) return;
-  const AUTH_PATH = /\/(AddSession|AccountChooser|ServiceLogin|InteractiveLogin|SignOutOptions|Logout|o\/oauth2\/|signin\/v2)/i;
   const isAuthUrl = (raw) => {
     try {
       const u = new URL(String(raw), window.location.href);
-      return /(^|\.)accounts\.google\.com$/i.test(u.hostname) && AUTH_PATH.test(u.pathname);
+      // Google has changed these endpoints over time (/AddSession,
+      // /signin/v2, /v3/signin/identifier, etc.). The accounts host is
+      // dedicated to identity flows, so match the host instead of relying on
+      // a stale path allowlist.
+      return /(^|\.)accounts\.google\.com$/i.test(u.hostname);
     } catch (_) {
       return false;
     }
   };
+  const installAuthRouting = () => {
+    const nativeOpen = window.open.bind(window);
+    try {
+      window.open = function () {
+        const raw = arguments.length > 0 ? arguments[0] : null;
+        if (raw != null && isAuthUrl(raw)) {
+          nativeOpen(String(raw), "_blank");
+          return null;
+        }
+        return nativeOpen.apply(window, arguments);
+      };
+    } catch (_) {}
+    // Some One-Bar versions render "Add another account" as a direct anchor
+    // instead of calling window.open. Catch the click while its user gesture
+    // is still active and promote the sign-in page to a visible tab.
+    document.addEventListener(
+      "click",
+      (event) => {
+        const path = typeof event.composedPath === "function" ? event.composedPath() : [];
+        let anchor = null;
+        for (const node of path) {
+          if (node && typeof node.closest === "function") {
+            anchor = node.closest("a[href]");
+            if (anchor) break;
+          }
+        }
+        if (!anchor || !isAuthUrl(anchor.href)) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        try {
+          nativeOpen(anchor.href, "_blank");
+        } catch (_) {}
+      },
+      true,
+    );
+    // Google may submit AddSession into a hidden blank-target frame. Retarget
+    // those forms to the visible top page instead of losing the sign-in UI.
+    document.addEventListener(
+      "submit",
+      (event) => {
+        const form = event.target;
+        if (!form || typeof form.getAttribute !== "function") return;
+        if (String(form.getAttribute("target") || "").toLowerCase() !== "_blank") return;
+        if (isAuthUrl(form.getAttribute("action") || form.action || "")) {
+          try {
+            form.target = "_top";
+          } catch (_) {}
+        }
+      },
+      true,
+    );
+  };
+  // The Gmail / Drive account menu can render in the top-level document
+  // instead of an ogs iframe, so route its account links too.
+  if (window === window.top) {
+    let googleMailOrDrive = false;
+    try {
+      googleMailOrDrive = /^(mail|drive)\.google\.com$/i.test(window.location.hostname);
+    } catch (_) {}
+    if (googleMailOrDrive) installAuthRouting();
+    return;
+  }
   let href = "";
   try {
     href = window.location.href;
@@ -1393,44 +1456,13 @@ const AUTH_IFRAME_ESCAPE_INIT_SCRIPT: &str = r##"
     } catch (_) {}
     return;
   }
-  // 2) Google One-Bar account switcher iframe (ogs.google.com): wrap
-  // window.open so any auth URL the switcher opens (AddSession /
-  // AccountChooser / ServiceLogin) is re-issued as a plain window.open,
-  // which on_new_window promotes to a foreground tab sharing the profile
-  // cookie jar instead of failing silently inside the cross-origin frame.
+  // Google One-Bar account switcher iframe (ogs.google.com) uses the same
+  // routing for window.open calls, direct anchors and blank-target forms.
   let onSwitcher = false;
   try {
     onSwitcher = /(^|\.)ogs\.google\.com$/i.test(window.location.hostname);
   } catch (_) {}
-  if (!onSwitcher) return;
-  const nativeOpen = window.open.bind(window);
-  try {
-    window.open = function () {
-      const raw = arguments.length > 0 ? arguments[0] : null;
-      if (raw != null && isAuthUrl(raw)) {
-        nativeOpen(String(raw), "_blank");
-        return null;
-      }
-      return nativeOpen.apply(window, arguments);
-    };
-  } catch (_) {}
-  // 3) <form target="_blank"> submits aimed at accounts.google.com would
-  // spawn an invisible popup; retarget them to _top so Google's
-  // AddSession / AccountChooser form submission navigates visibly.
-  document.addEventListener(
-    "submit",
-    (event) => {
-      const form = event.target;
-      if (!form || typeof form.getAttribute !== "function") return;
-      if (String(form.getAttribute("target") || "").toLowerCase() !== "_blank") return;
-      if (isAuthUrl(form.getAttribute("action") || form.action || "")) {
-        try {
-          form.target = "_top";
-        } catch (_) {}
-      }
-    },
-    true,
-  );
+  if (onSwitcher) installAuthRouting();
 })();"##;
 
 /// Enables WebView2's native swipe navigation (`ICoreWebView2Settings6` on
@@ -2915,21 +2947,23 @@ mod tests {
 
     #[test]
     fn test_auth_iframe_escape_script_guards() {
-        // The escape script must only run inside embedded frames, only match
-        // accounts.google.com multi-account auth paths, and re-request the
-        // URL via window.open so the new-window router promotes it to a
-        // foreground tab.
+        // The escape script routes Google account links from both the
+        // top-level Gmail/Drive page and the hidden switcher frames.
         assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("window === window.top"));
         assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("accounts\\.google\\.com"));
-        assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("AddSession"));
-        assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("AccountChooser"));
-        assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("window.open(href"));
+        assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("googleMailOrDrive"));
+        assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("nativeOpen(anchor.href, \"_blank\")"));
         // One-shot guard prevents reload loops.
         assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("__parikaramAuthEscaped"));
         // The One-Bar account switcher iframe host must be covered too.
         assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("ogs\\.google\\.com"));
         // window.open inside switcher frames is wrapped and re-routed.
         assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("window.open = function"));
+        // Direct Add another account anchors are caught during the click
+        // gesture, including newly introduced Google sign-in URL paths.
+        assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("\"click\""));
+        assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("event.composedPath"));
+        assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("nativeOpen(anchor.href, \"_blank\")"));
         // <form target="_blank"> submits aimed at accounts.google.com are
         // retargeted to _top so AddSession / AccountChooser navigate visibly.
         assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("form.target = \"_top\""));

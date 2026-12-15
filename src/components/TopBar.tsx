@@ -31,6 +31,7 @@ import { isStartUrl } from "../lib/start-page";
 import { formatShortcut } from "../utils/shortcuts";
 import { ShortcutBadge } from "./ShortcutBadge";
 import { AboutModal, ParikaramLogo } from "./ParikaramLogo";
+import { UpdateIndicator } from "./UpdateIndicator";
 
 interface TopBarProps {
   snap: BrowserSnapshot | null;
@@ -61,6 +62,7 @@ interface TopBarProps {
 
 const drag: DragRegionStyle = { WebkitAppRegion: "drag" };
 const noDrag: DragRegionStyle = { WebkitAppRegion: "no-drag" };
+type PopoverAnchor = { top: number; right: number };
 
 /**
  * Uniform right-side toolbar button: 32px square (or pill for the Shields
@@ -115,15 +117,20 @@ export function TopBar({
   const splitBtnRef = useRef<HTMLButtonElement>(null);
   const splitPanelRef = useRef<HTMLDivElement>(null);
   const [splitOpen, setSplitOpen] = useState(false);
+  const [shieldAnchor, setShieldAnchor] = useState<PopoverAnchor>({ top: 48, right: 12 });
+  const [splitAnchor, setSplitAnchor] = useState<PopoverAnchor>({ top: 48, right: 12 });
+  const [downloadsAnchor, setDownloadsAnchor] = useState<PopoverAnchor>({ top: 48, right: 12 });
+  const [extensionsAnchor, setExtensionsAnchor] = useState<PopoverAnchor>({ top: 48, right: 12 });
   // WebView2 native CanGoBack/CanGoForward for the active tab (SPA-aware on
   // YouTube/Shorts); `null` fields mean "unknown" and keep buttons enabled.
-  const [historyState, setHistoryState] = useState<HistoryState | null>(null);
+  const [historyEntry, setHistoryEntry] = useState<{ tabId: string; state: HistoryState | null } | null>(null);
   const activeDownloads = downloads.filter((download) => download.status === "in_progress").length;
 
   const activeTab = snap?.tabs.find((t) => t.id === snap?.active_tab_id) ?? null;
   const activeUrl = activeTab?.url ?? "";
   const startSurface = isStartUrl(activeUrl);
   const activeDomain = startSurface ? "" : getHost(activeUrl);
+  const historyState = historyEntry && historyEntry.tabId === snap?.active_tab_id ? historyEntry.state : null;
 
   // Show whatever the user is typing; otherwise follow the active tab's URL.
   const omniboxValue = omniboxDraft ?? (startSurface ? "" : activeUrl);
@@ -205,7 +212,7 @@ export function TopBar({
     setSplitOpen(false);
   }, [onShieldPopoverToggle, onDownloadsPopoverToggle, onExtensionsPopoverToggle]);
 
-  const anchorFor = (el: HTMLElement | null): { top: number; right: number } => {
+  const anchorFor = (el: HTMLElement | null): PopoverAnchor => {
     if (!el) return { top: 48, right: 12 };
     const rect = el.getBoundingClientRect();
     return {
@@ -214,7 +221,7 @@ export function TopBar({
     };
   };
 
-  const panelStyle = (anchor: { top: number; right: number }): React.CSSProperties => ({
+  const panelStyle = (anchor: PopoverAnchor): React.CSSProperties => ({
     position: "fixed",
     top: anchor.top,
     right: anchor.right,
@@ -222,6 +229,31 @@ export function TopBar({
     overflowY: "auto",
     zIndex: 50,
   });
+
+  const toggleShieldPopover = () => {
+    const nextOpen = !shieldOpen;
+    if (nextOpen) setShieldAnchor(anchorFor(shieldBtnRef.current));
+    onShieldPopoverToggle(nextOpen);
+  };
+  const toggleSplitPopover = () => {
+    const nextOpen = !splitOpen;
+    if (nextOpen) setSplitAnchor(anchorFor(splitBtnRef.current));
+    setSplitOpen(nextOpen);
+  };
+  const toggleDownloadsPopover = () => {
+    const nextOpen = !downloadsOpen;
+    if (nextOpen) setDownloadsAnchor(anchorFor(downloadsBtnRef.current));
+    onDownloadsPopoverToggle?.(nextOpen);
+  };
+  const toggleExtensionsPopover = () => {
+    const nextOpen = !extensionsOpen;
+    if (nextOpen) setExtensionsAnchor(anchorFor(extensionsBtnRef.current));
+    onExtensionsPopoverToggle?.(nextOpen);
+  };
+  const showShieldPopover = () => {
+    setShieldAnchor(anchorFor(shieldBtnRef.current));
+    onShieldPopoverToggle(true);
+  };
 
   useEffect(() => {
     if (!anyPopoverOpen) return;
@@ -251,22 +283,22 @@ export function TopBar({
   // WebView2 `HistoryChanged` event (fires for `pushState` entries too).
   useEffect(() => {
     const tabId = snap?.active_tab_id;
-    if (!tabId || !HAS_TAURI) {
-      setHistoryState(null);
-      return;
-    }
+    if (!tabId || !HAS_TAURI) return;
     let cancelled = false;
     invoke<HistoryState>("get_history_state", { tabId })
       .then((state) => {
-        if (!cancelled) setHistoryState(state);
+        if (!cancelled) setHistoryEntry({ tabId, state });
       })
-      .catch(() => setHistoryState(null));
+      .catch(() => setHistoryEntry({ tabId, state: null }));
     let unlistenFn: (() => void) | undefined;
     listen<HistoryChangedPayload>("parikaram://history-changed", (event) => {
       if (event.payload.tabId !== tabId) return;
-      setHistoryState({
-        canGoBack: event.payload.canGoBack,
-        canGoForward: event.payload.canGoForward,
+      setHistoryEntry({
+        tabId,
+        state: {
+          canGoBack: event.payload.canGoBack,
+          canGoForward: event.payload.canGoForward,
+        },
       });
     })
       .then((fn) => {
@@ -399,7 +431,7 @@ export function TopBar({
 
         <button
           ref={shieldBtnRef}
-          onClick={() => onShieldPopoverToggle(!shieldOpen)}
+          onClick={toggleShieldPopover}
           aria-expanded={shieldOpen}
           aria-haspopup="dialog"
           aria-label={showShield ? `Shields up, ${totalBlocked} blocked` : "Shields paused"}
@@ -417,7 +449,7 @@ export function TopBar({
             ref={shieldPanelRef}
             role="dialog"
             aria-label="Shields"
-            style={panelStyle(anchorFor(shieldBtnRef.current))}
+            style={panelStyle(shieldAnchor)}
             className="glass animate-rise edge-light w-80 bg-[var(--glass-strong)]"
           >
             <div className="flex items-center justify-between border-b border-[var(--stroke-soft)] px-3.5 py-2.5">
@@ -517,7 +549,7 @@ export function TopBar({
         <span className="relative flex" style={noDrag}>
           <button
             ref={splitBtnRef}
-            onClick={() => setSplitOpen((p) => !p)}
+            onClick={toggleSplitPopover}
             aria-label="Split view layout"
             aria-expanded={splitOpen}
             aria-haspopup="menu"
@@ -537,7 +569,7 @@ export function TopBar({
               ref={splitPanelRef}
               role="menu"
               aria-label="Split layout"
-              style={panelStyle(anchorFor(splitBtnRef.current))}
+              style={panelStyle(splitAnchor)}
               className="glass animate-rise edge-light w-44 bg-[var(--glass-strong)] p-1"
             >
               {snap?.split_tab_id ? (
@@ -616,7 +648,7 @@ export function TopBar({
         <span ref={downloadsPanelRef}>
           <button
             ref={downloadsBtnRef}
-            onClick={() => onDownloadsPopoverToggle?.(!downloadsOpen)}
+            onClick={toggleDownloadsPopover}
             aria-expanded={downloadsOpen}
             aria-haspopup="dialog"
             aria-label={activeDownloads > 0 ? `Downloads, ${activeDownloads} active` : "Downloads"}
@@ -634,10 +666,12 @@ export function TopBar({
             <DownloadsPopover
               downloads={downloads}
               onRefresh={() => onDownloadsRefresh?.()}
-              anchorStyle={panelStyle(anchorFor(downloadsBtnRef.current))}
+              anchorStyle={panelStyle(downloadsAnchor)}
             />
           )}
         </span>
+
+        <UpdateIndicator />
 
         {onToggleAiSidebar && (
           <button
@@ -653,7 +687,7 @@ export function TopBar({
 
         <button
           ref={extensionsBtnRef}
-          onClick={() => onExtensionsPopoverToggle?.(!extensionsOpen)}
+          onClick={toggleExtensionsPopover}
           aria-expanded={extensionsOpen}
           aria-haspopup="dialog"
           aria-label="Extensions"
@@ -668,7 +702,7 @@ export function TopBar({
             ref={extensionsPanelRef}
             role="dialog"
             aria-label="Extensions"
-            style={panelStyle(anchorFor(extensionsBtnRef.current))}
+            style={panelStyle(extensionsAnchor)}
             className="glass animate-rise w-64 bg-[var(--glass-strong)] p-3.5"
           >
             <div className="flex items-center justify-between">
@@ -684,7 +718,7 @@ export function TopBar({
             <button
               onClick={() => {
                 onExtensionsPopoverToggle?.(false);
-                onShieldPopoverToggle(true);
+                showShieldPopover();
               }}
               className="btn-soft mt-2.5 w-full"
             >
