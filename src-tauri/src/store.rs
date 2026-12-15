@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Mutex;
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProfileRecord {
@@ -508,25 +508,31 @@ impl StoreState {
     ) -> Result<(), String> {
         self.0
             .lock()
-            .unwrap()
+            .map_err(|e| e.to_string())?
             .record_history_internal(profile_id, url, title)
     }
 
     pub fn sync_workspace_snapshot(&self, space_id: &str, tabs_json: &str) -> Result<(), String> {
         self.0
             .lock()
-            .unwrap()
+            .map_err(|e| e.to_string())?
             .save_workspace_snapshot(space_id, tabs_json)
     }
 
     pub fn sync_spaces_snapshot(&self, spaces_json: &str) -> Result<(), String> {
-        self.0.lock().unwrap().save_spaces_snapshot(spaces_json)
+        self.0
+            .lock()
+            .map_err(|e| e.to_string())?
+            .save_spaces_snapshot(spaces_json)
     }
 
     pub fn load_workspace_snapshot(
         &self,
     ) -> Result<(Vec<serde_json::Value>, Vec<serde_json::Value>), String> {
-        self.0.lock().unwrap().load_workspace_snapshot()
+        self.0
+            .lock()
+            .map_err(|e| e.to_string())?
+            .load_workspace_snapshot()
     }
 
     pub fn active_profile_id(&self) -> String {
@@ -661,7 +667,24 @@ pub async fn switch_profile(
 ) -> Result<serde_json::Value, String> {
     {
         let mut inner = store.0.lock().map_err(|e| e.to_string())?;
+        let exists: i64 = inner
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM profiles WHERE id = ?1",
+                rusqlite::params![&profile_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if exists == 0 {
+            return Err("Unknown profile".to_string());
+        }
         inner.active_profile_id = profile_id.clone();
+    }
+    // Drop pending permission prompts from the previous profile context.
+    if let Some(perms) = app.try_state::<crate::permissions::PermissionState>() {
+        if let Ok(mut pending) = perms.0.lock() {
+            pending.clear();
+        }
     }
     let (spaces_json, tabs_json) = store.load_workspace_snapshot()?;
 
@@ -1340,6 +1363,7 @@ fn ensure_known_download(state: &tauri::State<'_, StoreState>, path: &str) -> Re
     if path.trim().is_empty() {
         return Err("Missing download path".to_string());
     }
+    validate_download_path(path)?;
     let guard = state.0.lock().map_err(|e| e.to_string())?;
     let count: i64 = guard
         .conn
@@ -1355,11 +1379,28 @@ fn ensure_known_download(state: &tauri::State<'_, StoreState>, path: &str) -> Re
     Ok(())
 }
 
+fn validate_download_path(path: &str) -> Result<(), String> {
+    if path.contains('\0') || path.contains('\n') || path.contains('\r') {
+        return Err("Invalid download path".to_string());
+    }
+    let p = std::path::Path::new(path);
+    if !p.is_absolute() {
+        return Err("Download path must be absolute".to_string());
+    }
+    let canonical = p
+        .canonicalize()
+        .map_err(|_| "Download file no longer exists".to_string())?;
+    if !canonical.is_file() {
+        return Err("Download path is not a file".to_string());
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "windows")]
 fn reveal_in_file_manager(path: &str) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    std::process::Command::new("explorer")
-        .raw_arg(format!("/select,\"{path}\""))
+    // Pass as a normal argument (no shell/cmd parsing). Path is validated first.
+    std::process::Command::new("explorer.exe")
+        .arg(format!("/select,{path}"))
         .spawn()
         .map(|_| ())
         .map_err(|e| e.to_string())
@@ -1389,9 +1430,9 @@ fn reveal_in_file_manager(path: &str) -> Result<(), String> {
 
 #[cfg(target_os = "windows")]
 fn open_in_default_app(path: &str) -> Result<(), String> {
-    // `start` is a cmd builtin; the empty argument supplies the window title.
-    std::process::Command::new("cmd")
-        .args(["/C", "start", "", path])
+    // Avoid cmd.exe/start parsing; explorer delegates to the default handler safely.
+    std::process::Command::new("explorer.exe")
+        .arg(path)
         .spawn()
         .map(|_| ())
         .map_err(|e| e.to_string())

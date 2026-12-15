@@ -87,11 +87,19 @@ pub fn normalize_input_to_url(raw: &str) -> String {
     if trimmed.is_empty() || trimmed == "about:blank" {
         return "https://example.com".to_string();
     }
-    if trimmed.starts_with("http://")
-        || trimmed.starts_with("https://")
-        || trimmed.starts_with("about:")
-    {
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         return trimmed.to_string();
+    }
+    // Keep only benign internal/about pages; block other schemes (file:, javascript:, data:, etc.).
+    if trimmed.starts_with("about:") {
+        let lower = trimmed.to_ascii_lowercase();
+        if lower == "about:blank" {
+            return "https://example.com".to_string();
+        }
+        return trimmed.to_string();
+    }
+    if trimmed.contains("://") {
+        return format!("https://duckduckgo.com/?q={}", urlencoding::encode(trimmed));
     }
     if !trimmed.contains(' ') && trimmed.contains('.') {
         return format!("https://{}", trimmed);
@@ -197,6 +205,24 @@ pub fn is_start_url(url: &str) -> bool {
 pub fn is_openable_tab_url(url: &str) -> bool {
     let trimmed = url.trim();
     trimmed.starts_with("http://") || trimmed.starts_with("https://")
+}
+
+/// Auth/sign-in popups need a real window with opener semantics (Google account
+/// chooser, OAuth flows). Converting them to tabs breaks `window.open` callers.
+fn is_auth_popup_url(url: &tauri::Url) -> bool {
+    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    let path = url.path().to_ascii_lowercase();
+    host == "accounts.google.com"
+        || host == "accounts.youtube.com"
+        || host == "consent.google.com"
+        || host == "myaccount.google.com"
+        || (host.ends_with(".google.com")
+            && (path.contains("/oauth")
+                || path.contains("/signin")
+                || path.contains("/servicelogin")))
+        || host == "appleid.apple.com"
+        || (host == "github.com" && path.starts_with("/login/oauth"))
+        || (host == "login.microsoftonline.com")
 }
 
 // ── Profile storage isolation ───────────────────────────────────
@@ -317,7 +343,7 @@ static WEBVIEW_SYNC_LOCK: Mutex<()> = Mutex::new(());
 
 impl BrowserState {
     pub fn snapshot(&self) -> BrowserSnapshot {
-        let inner = self.0.lock().unwrap();
+        let inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
         BrowserSnapshot {
             spaces: inner.spaces.clone(),
             active_space_id: inner.active_space_id.clone(),
@@ -337,7 +363,7 @@ fn persist_workspace(
     state: &BrowserState,
 ) -> Result<(), String> {
     let (spaces, tabs) = {
-        let inner = state.0.lock().unwrap();
+        let inner = state.0.lock().unwrap_or_else(|e| e.into_inner());
         (inner.spaces.clone(), inner.tabs.clone())
     };
 
@@ -1423,12 +1449,17 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
                     })
                     // Popups (target="_blank", window.open, Ctrl/middle click)
                     // become Parikaram tabs instead of unmanaged windows.
+                    // Auth/OAuth popups keep native window semantics so Google sign-in
+                    // account-chooser flows (which rely on window.opener) work.
                     .on_new_window({
                         let handle = app.clone();
                         move |url: tauri::Url, _features: tauri::webview::NewWindowFeatures| {
                             // Deferred dispatch (see `schedule_open_url_in_new_tab`):
                             // this fires inside WebView2's NewWindowRequested COM
                             // callback on the STA UI thread.
+                            if is_auth_popup_url(&url) {
+                                return tauri::webview::NewWindowResponse::Allow;
+                            }
                             schedule_open_url_in_new_tab(&handle, url.to_string());
                             tauri::webview::NewWindowResponse::Deny
                         }
@@ -1512,12 +1543,17 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
                     })
                     // Popups (target="_blank", window.open, Ctrl/middle click)
                     // become Parikaram tabs instead of unmanaged windows.
+                    // Auth/OAuth popups keep native window semantics so Google sign-in
+                    // account-chooser flows (which rely on window.opener) work.
                     .on_new_window({
                         let handle = app.clone();
                         move |url: tauri::Url, _features: tauri::webview::NewWindowFeatures| {
                             // Deferred dispatch (see `schedule_open_url_in_new_tab`):
                             // this fires inside WebView2's NewWindowRequested COM
                             // callback on the STA UI thread.
+                            if is_auth_popup_url(&url) {
+                                return tauri::webview::NewWindowResponse::Allow;
+                            }
                             schedule_open_url_in_new_tab(&handle, url.to_string());
                             tauri::webview::NewWindowResponse::Deny
                         }
@@ -1654,7 +1690,15 @@ pub async fn create_tab(
         }
     }
     let tid = uuid::Uuid::new_v4().to_string();
-    let mut target_url = url.unwrap_or_else(|| START_URL.to_string());
+    let requested = url.unwrap_or_else(|| START_URL.to_string());
+    let mut target_url = if is_start_url(&requested) {
+        START_URL.to_string()
+    } else {
+        normalize_input_to_url(&requested)
+    };
+    if !is_start_url(&target_url) && !is_openable_tab_url(&target_url) {
+        return Err("Only http/https URLs can be opened in tabs".to_string());
+    }
     // Block ad/tracker URLs on tab creation
     {
         let mut ab = adblock.0.lock().map_err(|e| e.to_string())?;
@@ -1760,10 +1804,15 @@ pub async fn navigate_tab(
     input: String,
 ) -> Result<serde_json::Value, String> {
     let resolved_url = normalize_input_to_url(&input);
+    if !is_start_url(&resolved_url) && !is_openable_tab_url(&resolved_url) {
+        return Err("Only http/https URLs can be opened in tabs".to_string());
+    }
     // Block ad/tracker URLs on navigation
     let final_url = {
         let mut ab = adblock.0.lock().map_err(|e| e.to_string())?;
-        if ab.check_url(&resolved_url, &resolved_url, "document", Some(&tab_id)) {
+        if !is_start_url(&resolved_url)
+            && ab.check_url(&resolved_url, &resolved_url, "document", Some(&tab_id))
+        {
             "https://example.com".to_string()
         } else {
             resolved_url.clone()
@@ -1778,7 +1827,8 @@ pub async fn navigate_tab(
     drop(inner);
 
     // Record history in store
-    let _ = store.record_history_internal("default", &final_url, "Loading...");
+    let profile_id = store.active_profile_id();
+    let _ = store.record_history_internal(&profile_id, &final_url, "Loading...");
     persist_workspace(&store, &state).ok();
 
     #[cfg(desktop)]

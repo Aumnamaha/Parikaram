@@ -228,6 +228,45 @@ fn parse_anthropic_delta(json_line: &str) -> Option<String> {
     None
 }
 
+fn is_local_host(host: &str) -> bool {
+    matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]")
+}
+
+/// Validate an optional base URL override. Prevents a compromised renderer from
+/// exfiltrating stored API keys to an attacker-controlled endpoint (SSRF/key leak).
+fn validate_base_url_override(
+    provider: &AiProviderInfo,
+    configured_base_url: &str,
+    override_url: &str,
+) -> Result<String, String> {
+    let normalized = normalize_openai_base_url(override_url);
+    if normalized.is_empty() {
+        return Err("Invalid base URL override".to_string());
+    }
+    let parsed =
+        url::Url::parse(&normalized).map_err(|_| "Invalid base URL override".to_string())?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        _ => return Err("Base URL override must use http or https".to_string()),
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Base URL override must not include credentials".to_string());
+    }
+    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+    let configured_host = url::Url::parse(&normalize_openai_base_url(configured_base_url))
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .unwrap_or_default();
+
+    // Allow localhost (LM Studio/Ollama/local proxy) or same-host as configured provider.
+    // This blocks exfiltrating API keys to arbitrary remote hosts.
+    let _ = provider; // provider retained for future per-provider policy.
+    if is_local_host(&host) || (!configured_host.is_empty() && host == configured_host) {
+        return Ok(normalized);
+    }
+    Err("Base URL override host is not allowed".to_string())
+}
+
 /// Normalize an OpenAI-compatible base URL so `<base>/models` and
 /// `<base>/chat/completions` always hit valid endpoints.
 ///
@@ -429,11 +468,12 @@ pub async fn list_provider_models(
         let provider = inner
             .find_provider(&provider_id)
             .ok_or_else(|| format!("Unknown provider: {}", provider_id))?;
-        let base_url = base_url_override.as_deref().unwrap_or(&provider.base_url);
-        // Normalize bare host overrides while preserving provider API paths
-        // such as /v1 and /v1beta before appending /models.
-        let api_root = normalize_openai_base_url(base_url);
-        (provider.clone(), api_root)
+        let base_url = if let Some(override_url) = base_url_override.as_deref() {
+            validate_base_url_override(provider, &provider.base_url, override_url)?
+        } else {
+            normalize_openai_base_url(&provider.base_url)
+        };
+        (provider.clone(), base_url)
     };
 
     let key: Option<String> = state
@@ -490,12 +530,11 @@ pub async fn stream_ai_chat(
         let prov = inner
             .find_provider(&req.provider_id)
             .ok_or_else(|| format!("Unknown provider: {}", req.provider_id))?;
-        let url =
-            normalize_openai_base_url(&if let Some(ref override_url) = req.base_url_override {
-                override_url.clone()
-            } else {
-                prov.base_url.clone()
-            });
+        let url = if let Some(ref override_url) = req.base_url_override {
+            validate_base_url_override(prov, &prov.base_url, override_url)?
+        } else {
+            normalize_openai_base_url(&prov.base_url)
+        };
         (url, prov.kind.clone())
     };
 
@@ -573,6 +612,8 @@ pub async fn stream_ai_chat(
     // Spawn streaming task.
     tauri::async_runtime::spawn(async move {
         let mut full_text_buf = String::new();
+        let mut full_text_truncated = false;
+        const MAX_STREAM_TEXT_BYTES: usize = 512 * 1024;
         let response = match builder.send().await {
             Ok(resp) => resp,
             Err(e) => {
@@ -652,18 +693,33 @@ pub async fn stream_ai_chat(
                     return;
                 }
                 if let Some(delta) = parse_sse_delta(&provider_kind, line) {
-                    full_text_buf.push_str(&delta);
+                    if full_text_buf.len() + delta.len() <= MAX_STREAM_TEXT_BYTES {
+                        full_text_buf.push_str(&delta);
+                    } else {
+                        let remaining = MAX_STREAM_TEXT_BYTES.saturating_sub(full_text_buf.len());
+                        if remaining > 0 {
+                            let mut end = remaining;
+                            while end > 0 && !delta.is_char_boundary(end) {
+                                end -= 1;
+                            }
+                            full_text_buf.push_str(&delta[..end]);
+                        }
+                        full_text_truncated = true;
+                    }
                     let _ = app.emit(
                         "ai-stream-chunk",
                         AiStreamChunkEvent {
                             request_id: req.request_id.clone(),
-                            delta: delta.clone(),
+                            delta,
                         },
                     );
                 }
             }
         }
 
+        if full_text_truncated {
+            full_text_buf.push_str("\n\n[response truncated]");
+        }
         let _ = app.emit(
             "ai-stream-done",
             AiStreamDoneEvent {

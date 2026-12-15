@@ -129,4 +129,11 @@ pub fn install(app: &AppHandle, webview: &tauri::Webview, tab_id: &str) {
 /// WKWebView and WebKitGTK reach the network through wry without exposing a
 /// pre-request hook, so those backends keep the injected shield bootstrap.
 #[cfg(not(windows))]
-pub fn install(_app: &AppHandle, _webview: &tauri::Webview, _tab_id: &str) {}
+pub fn install(_app: &AppHandle, _webview: &tauri::Webview, _tab_id: &str) {
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    LOGGED.call_once(|| {
+        eprintln!(
+            "[shield] Native request-level blocking is only active on Windows; non-Windows builds rely on page-side shields."
+        );
+    });
+}

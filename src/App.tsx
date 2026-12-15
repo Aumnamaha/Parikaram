@@ -243,13 +243,15 @@ function App() {
   // Sidebar hide the moment fullscreen engages.
   useEffect(() => {
     if (!HAS_TAURI) return;
-    invoke("get_browser_fullscreen")
-      .then((value) => setIsFullscreen(Boolean(value)))
-      .catch(console.error);
     let disposed = false;
+    invoke("get_browser_fullscreen")
+      .then((value) => {
+        if (!disposed) setIsFullscreen(Boolean(value));
+      })
+      .catch(console.error);
     let unlisten: (() => void) | undefined;
     void listen("parikaram://fullscreen-changed", (event) => {
-      setIsFullscreen(Boolean(event.payload));
+      if (!disposed) setIsFullscreen(Boolean(event.payload));
     }).then((off) => {
       if (disposed) off();
       else unlisten = off;
@@ -640,6 +642,7 @@ function App() {
     commandPaletteOpen,
     shieldPopoverOpen,
     downloadsOpen,
+    extensionsPopoverOpen,
     drawerOpen,
     zenMode,
     findOpen,
