@@ -33,6 +33,16 @@ pub const DEFAULT_FILTER_RULES: &[&str] = &[
     "@@||youtube.com/watch^",
     "@@||youtube.com/youtubei/v1/player^",
     "@@||googlevideo.com/videoplayback^",
+    // --- Google account & One-Bar infrastructure (never block) ---
+    // The account-switcher iframe (ogs.google.com) and the multi-login flows
+    // on accounts.google.com ("Sign in", "Add another account", AddSession)
+    // rely on these hosts staying reachable; blocking them makes clicking
+    // "Sign in" on a secondary account fail silently.
+    "@@||accounts.google.com^",
+    "@@||ogs.google.com^",
+    "@@||apis.google.com^",
+    "@@||ssl.gstatic.com^",
+    "@@||www.gstatic.com^",
     // --- Facebook Tracking ---
     "||connect.facebook.net^",
     "||facebook.com/tr^",
@@ -643,6 +653,35 @@ mod tests {
         assert!(state.check_url(
             "https://www.google-analytics.com/analytics.js",
             "https://example.com",
+            "",
+            None
+        ));
+    }
+
+    #[test]
+    fn test_google_account_infrastructure_never_blocked() {
+        let mut state = AdblockInner::new();
+        // Multi-account sign-in, account chooser and the One-Bar switcher
+        // must never be filtered, even from a Google-app source page.
+        for url in [
+            "https://accounts.google.com/AddSession?continue=https%3A%2F%2Fmail.google.com",
+            "https://accounts.google.com/AccountChooser",
+            "https://accounts.google.com/ServiceLogin?hl=en",
+            "https://accounts.google.com/o/oauth2/auth?client_id=123&response_type=code",
+            "https://ogs.google.com/u/0/widget/app",
+            "https://apis.google.com/js/api.js",
+            "https://ssl.gstatic.com/account/choice/load",
+            "https://www.gstatic.com/account/choice/script",
+        ] {
+            assert!(
+                !state.check_url(url, "https://mail.google.com/mail/u/0/", "", None),
+                "must never block {url}"
+            );
+        }
+        // Sanity: the engine still blocks real ad traffic.
+        assert!(state.check_url(
+            "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js",
+            "https://mail.google.com/mail/u/0/",
             "",
             None
         ));
