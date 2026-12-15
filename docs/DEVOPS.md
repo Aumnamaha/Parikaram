@@ -64,7 +64,7 @@ If you later regenerate the key with a password, also add:
 TAURI_SIGNING_PRIVATE_KEY_PASSWORD
 ```
 
-`bundle.createUpdaterArtifacts` is `true` in `src-tauri/tauri.conf.json`, so `tauri-action` writes `latest.json` next to the installers. The app reads that file from:
+`bundle.createUpdaterArtifacts` is `false` in `src-tauri/tauri.conf.json` until the `TAURI_SIGNING_PRIVATE_KEY` repository secret is configured: with the flag on and no signing key available, `tauri build` aborts (exit code 1), which broke every runner of the `v0.3.4` and `v0.3.5` release workflows. Once the secret is set, flip the flag back to `true` and `tauri-action` will write `latest.json` next to the installers. The app reads that file from:
 
 ```text
 https://github.com/Aumnamaha/Parikaram/releases/latest/download/latest.json
