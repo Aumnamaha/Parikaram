@@ -41,6 +41,7 @@ pub const DEFAULT_FILTER_RULES: &[&str] = &[
     "@@||accounts.google.com^",
     "@@||ogs.google.com^",
     "@@||apis.google.com^",
+    "@@||clients6.google.com^",
     "@@||ssl.gstatic.com^",
     "@@||www.gstatic.com^",
     // --- Facebook Tracking ---
@@ -670,6 +671,8 @@ mod tests {
             "https://accounts.google.com/o/oauth2/auth?client_id=123&response_type=code",
             "https://ogs.google.com/u/0/widget/app",
             "https://apis.google.com/js/api.js",
+            "https://signaler-pa.clients6.google.com/push",
+            "https://people-pa.clients6.google.com/people/feed",
             "https://ssl.gstatic.com/account/choice/load",
             "https://www.gstatic.com/account/choice/script",
         ] {

@@ -199,45 +199,37 @@ pub fn is_openable_tab_url(url: &str) -> bool {
     trimmed.starts_with("http://") || trimmed.starts_with("https://")
 }
 
-/// True when `url` points at a Google / standard-OAuth multi-login or
-/// account-switching popup (`AddSession`, `AccountChooser`, `ServiceLogin`,
-/// `signin/v2`, `o/oauth2`, the One-Bar switcher host `ogs.google.com`, ...).
-/// Those popups must run inside WebView2's native window so they share the
-/// profile's cookie jar (`SID`, `HSID`, `SSID`, `ACCOUNT_CHOOSER`, ...) and
-/// keep the opener's `window.opener`: signing into a secondary Google account
-/// then updates the shared session and Gmail/Drive refresh their account
-/// switcher automatically instead of forcing the user to sign out first.
-pub fn is_auth_popup_url(url: &str) -> bool {
-    let Ok(parsed) = url::Url::parse(url.trim()) else {
-        return false;
-    };
-    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
-    // Google multi-login endpoints & the One-Bar account switcher iframe.
-    // Every path on these hosts is auth infrastructure, so the whole host is
-    // allowed to run as a native popup.
-    if host == "accounts.google.com"
-        || host.ends_with(".accounts.google.com")
-        || host == "ogs.google.com"
-        || host.ends_with(".ogs.google.com")
-    {
-        return true;
-    }
-    // Standard identity-provider popup flows.
-    if host == "appleid.apple.com"
-        || host == "login.microsoftonline.com"
-        || host == "login.live.com"
-    {
-        return true;
-    }
-    if host == "github.com"
-        && parsed
-            .path()
-            .to_ascii_lowercase()
-            .starts_with("/login/oauth")
-    {
-        return true;
-    }
-    false
+/// Disables WebView2 Tracking Prevention on a freshly created child
+/// webview's profile.
+///
+/// The default (Balanced) level strips third-party cookies inside
+/// cross-origin iframes, so Google's One-Bar account switcher (the
+/// `ogs.google.com` iframe inside `mail.google.com` / `drive.google.com`)
+/// cannot read or write the multi-login session cookies (`ACCOUNT_CHOOSER`,
+/// `OSID`, `LSID`) shared between `accounts.google.com`, `ogs.google.com`,
+/// `mail.google.com` and `drive.google.com` — which breaks "Sign in" /
+/// "Add another account" and forces a full sign-out. `NONE` makes the
+/// cross-subdomain Google cookies behave exactly like Chrome/Brave.
+#[cfg(windows)]
+fn disable_tracking_prevention(webview: &tauri::Webview) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::*;
+    use windows::core::Interface as _;
+    let _ = webview.with_webview(move |platform| {
+        // SAFETY: `with_webview` runs on the UI thread that created these COM
+        // objects, which is the only thread allowed to touch them.
+        unsafe {
+            let Ok(core) = platform.controller().CoreWebView2() else {
+                return;
+            };
+            if let Ok(profile) = core.cast::<ICoreWebView2_13>().and_then(|c| c.Profile()) {
+                if let Ok(profile3) = profile.cast::<ICoreWebView2Profile3>() {
+                    let _ = profile3.SetPreferredTrackingPreventionLevel(
+                        COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_NONE,
+                    );
+                }
+            }
+        }
+    });
 }
 
 // ── Profile storage isolation ───────────────────────────────────
@@ -629,18 +621,6 @@ const NEW_TAB_CLICK_SCRIPT: &str = r#"
   };
   const routable = (href) =>
     !!href && (href.startsWith('http://') || href.startsWith('https://'));
-  // Google multi-account sign-in / One-Bar account-switcher links must keep
-  // WebView2's native NewWindowRequested flow: the native popup shares the
-  // profile cookie jar and the opener's `window.opener`, so signing into a
-  // secondary account updates the session and refreshes Gmail/Drive.
-  const AUTH_HOST_RE = /(^|\.)accounts\.google\.com$|(^|\.)ogs\.google\.com$/i;
-  const isAuthPopup = (href) => {
-    try {
-      return AUTH_HOST_RE.test(new URL(href).hostname);
-    } catch (e) {
-      return false;
-    }
-  };
   const route = (event) => {
     const middleClick = event.type === 'auxclick' && event.button === 1;
     const modifierClick =
@@ -649,7 +629,6 @@ const NEW_TAB_CLICK_SCRIPT: &str = r#"
     const anchor = anchorFrom(event);
     if (!anchor) return;
     if (!routable(anchor.href)) return;
-    if (isAuthPopup(anchor.href)) return;
     event.preventDefault();
     event.stopPropagation();
     window.open(anchor.href, '_blank');
@@ -1480,19 +1459,18 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
                     .on_new_window({
                         let handle = app.clone();
                         move |url: tauri::Url, _features: tauri::webview::NewWindowFeatures| {
-                            let url_str = url.to_string();
-                            // Google/standard-OAuth multi-login popups (`AddSession`,
-                            // `AccountChooser`, One-Bar `ogs.google.com`) must stay
-                            // native: `Allow` leaves the NewWindowRequested event
-                            // unhandled, so WebView2 opens its own popup sharing this
-                            // environment's cookie jar and keeps `window.opener`.
-                            if is_auth_popup_url(&url_str) {
-                                return tauri::webview::NewWindowResponse::Allow;
-                            }
+                            // EVERY new-window URL — including Google `AddSession` /
+                            // `AccountChooser` multi-account auth popups — becomes a
+                            // foreground Parikaram tab. Parikaram's webviews are child
+                            // controls without a browser-chrome popup shell, so an
+                            // unhandled (`Allow`) NewWindowRequested would orphan the
+                            // flow; a foreground tab shares the exact same profile
+                            // `data_directory`, so the auth flow updates the shared
+                            // Google session cookies and Gmail/Drive refresh cleanly.
                             // Deferred dispatch (see `schedule_open_url_in_new_tab`):
                             // this fires inside WebView2's NewWindowRequested COM
                             // callback on the STA UI thread.
-                            schedule_open_url_in_new_tab(&handle, url_str);
+                            schedule_open_url_in_new_tab(&handle, url.to_string());
                             tauri::webview::NewWindowResponse::Deny
                         }
                     });
@@ -1508,6 +1486,10 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
                         eprintln!("[sync] add_child OK for {}", label);
                         // Filter requests natively, before any page script runs.
                         crate::request_guard::install(app, &webview, aid);
+                        // Let cross-subdomain Google auth cookies through (the
+                        // One-Bar account switcher needs them).
+                        #[cfg(windows)]
+                        disable_tracking_prevention(&webview);
                         install_context_menu(app, &webview);
                         install_fullscreen_watcher(app, &webview);
                         install_history_watcher(app, &webview, aid);
@@ -1578,17 +1560,10 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
                     .on_new_window({
                         let handle = app.clone();
                         move |url: tauri::Url, _features: tauri::webview::NewWindowFeatures| {
-                            let url_str = url.to_string();
-                            // Google/standard-OAuth multi-login popups stay native so
-                            // `window.opener` and the shared cookie jar survive; see
-                            // the primary pane for the full rationale.
-                            if is_auth_popup_url(&url_str) {
-                                return tauri::webview::NewWindowResponse::Allow;
-                            }
-                            // Deferred dispatch (see `schedule_open_url_in_new_tab`):
-                            // this fires inside WebView2's NewWindowRequested COM
-                            // callback on the STA UI thread.
-                            schedule_open_url_in_new_tab(&handle, url_str);
+                            // Same routing as the primary pane: every new-window URL,
+                            // Google multi-account auth flows included, becomes a
+                            // foreground tab sharing the profile cookie jar.
+                            schedule_open_url_in_new_tab(&handle, url.to_string());
                             tauri::webview::NewWindowResponse::Deny
                         }
                     });
@@ -1603,6 +1578,8 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
                     ) {
                         Ok(webview) => {
                             crate::request_guard::install(app, &webview, sid);
+                            #[cfg(windows)]
+                            disable_tracking_prevention(&webview);
                             install_context_menu(app, &webview);
                             install_fullscreen_watcher(app, &webview);
                             install_history_watcher(app, &webview, sid);
@@ -2641,47 +2618,25 @@ mod tests {
     }
 
     #[test]
-    fn test_is_auth_popup_url() {
-        // Google multi-account sign-in & account-switcher flows.
-        assert!(is_auth_popup_url(
-            "https://accounts.google.com/AddSession?continue=https%3A%2F%2Fmail.google.com"
-        ));
-        assert!(is_auth_popup_url(
-            "https://accounts.google.com/AccountChooser"
-        ));
-        assert!(is_auth_popup_url(
-            "https://accounts.google.com/ServiceLogin?hl=en"
-        ));
-        assert!(is_auth_popup_url(
-            "https://accounts.google.com/signin/v2/identifier"
-        ));
-        assert!(is_auth_popup_url(
-            "https://accounts.google.com/o/oauth2/auth?client_id=123&response_type=code"
-        ));
-        assert!(is_auth_popup_url(
-            "https://accounts.google.com/InteractiveLogin"
-        ));
-        // One-Bar account switcher iframe host.
-        assert!(is_auth_popup_url("https://ogs.google.com/u/0/widget/app"));
-        // Standard OAuth popups.
-        assert!(is_auth_popup_url(
-            "https://appleid.apple.com/auth/authorize"
-        ));
-        assert!(is_auth_popup_url(
-            "https://login.microsoftonline.com/common/oauth2/v2.0/authorize"
-        ));
-        assert!(is_auth_popup_url(
-            "https://github.com/login/oauth/authorize?client_id=x"
-        ));
-        // Regular browsing URLs must still become Parikaram tabs.
-        assert!(!is_auth_popup_url("https://www.google.com/"));
-        assert!(!is_auth_popup_url("https://mail.google.com/mail/u/0/"));
-        assert!(!is_auth_popup_url("https://drive.google.com/"));
-        assert!(!is_auth_popup_url("https://example.com/AddSession"));
-        assert!(!is_auth_popup_url(
-            "https://accounts.google.com.evil.example/AddSession"
-        ));
-        assert!(!is_auth_popup_url("javascript:void(0)"));
+    fn test_google_auth_urls_route_to_foreground_tab() {
+        // Every Google multi-account sign-in URL is a real http(s) URL, so the
+        // new-window router (`schedule_open_url_in_new_tab`) turns it into a
+        // foreground Parikaram tab sharing the profile cookie jar — the
+        // `AddSession` / `AccountChooser` flow completes against the shared
+        // Google session instead of being orphaned in a detached popup.
+        for url in [
+            "https://accounts.google.com/AddSession?continue=https%3A%2F%2Fmail.google.com",
+            "https://accounts.google.com/AccountChooser",
+            "https://accounts.google.com/ServiceLogin?hl=en",
+            "https://accounts.google.com/signin/v2/identifier",
+            "https://accounts.google.com/o/oauth2/auth?client_id=123&response_type=code",
+            "https://ogs.google.com/u/0/widget/app",
+        ] {
+            assert!(is_openable_tab_url(url), "must open as tab: {url}");
+        }
+        // Non-web popup payloads still never become tabs.
+        assert!(!is_openable_tab_url("about:blank"));
+        assert!(!is_openable_tab_url("javascript:void(0)"));
     }
 
     #[test]
