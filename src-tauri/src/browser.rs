@@ -1108,6 +1108,82 @@ pub struct HistoryChangedPayload {
     pub can_go_forward: bool,
 }
 
+/// Spacebar play/pause for YouTube Shorts. On `youtube.com/shorts/...` the
+/// outer feed either scrolls on Space or the key never reaches the active
+/// `<video>`, so this capture-phase handler resolves the active Short's
+/// video element, swallows the key (`preventDefault` +
+/// `stopImmediatePropagation` — no feed scroll) and toggles playback. It is
+/// strictly scoped to the Shorts path and yields to editable fields so
+/// typing in the comment box works normally.
+#[cfg(desktop)]
+// `r##"` (not `r#"`) because the JS selector `"#player-container"` contains
+// the `r#"` raw-string terminator sequence.
+const SHORTS_SPACEBAR_INIT_SCRIPT: &str = r##"
+(() => {
+  if (window.__parikaramShortsSpacebar) return;
+  window.__parikaramShortsSpacebar = true;
+  // Strictly scoped: youtube.com host, Shorts path only.
+  const isShorts = () =>
+    /(^|\.)youtube\.com$/i.test(window.location.hostname) &&
+    window.location.pathname.startsWith("/shorts");
+  // Never hijack Space while typing: inputs, textareas, selects,
+  // contenteditable regions and ARIA textboxes keep the key.
+  const isEditable = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    const tag = el.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+    if (el.isContentEditable) return true;
+    if (typeof el.closest === "function" &&
+        el.closest('[contenteditable="true"], [role="textbox"]')) return true;
+    return false;
+  };
+  const activeShortVideo = () => {
+    try {
+      const direct = document.querySelector("ytd-reel-video-renderer[is-active] video");
+      if (direct) return direct;
+    } catch (_) {}
+    // Fallback: a decoded <video> whose bounding rect covers the viewport
+    // center (the Short currently on screen).
+    const cx = window.innerWidth / 2;
+    const cy = window.innerHeight / 2;
+    const videos = document.querySelectorAll("video");
+    for (const video of videos) {
+      if (video.readyState < 2) continue;
+      const r = video.getBoundingClientRect();
+      if (r.left <= cx && cx <= r.right && r.top <= cy && cy <= r.bottom) return video;
+    }
+    return null;
+  };
+  window.addEventListener(
+    "keydown",
+    (event) => {
+      if (event.code !== "Space" && event.key !== " ") return;
+      if (event.ctrlKey || event.metaKey || event.altKey) return;
+      if (!isShorts()) return;
+      const path = typeof event.composedPath === "function" ? event.composedPath() : null;
+      const target = (path && path[0]) || event.target;
+      if (isEditable(target)) return;
+      const video = activeShortVideo();
+      if (!video) return;
+      // Swallow the key so the Shorts container neither scrolls nor eats it.
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      try {
+        if (video.paused) void video.play();
+        else video.pause();
+      } catch (_) {}
+      try {
+        // Focus the player container so YouTube's native HUD updates cleanly.
+        const container = document.querySelector("#player-container") || video;
+        if (container && typeof container.focus === "function") {
+          container.focus({ preventScroll: true });
+        }
+      } catch (_) {}
+    },
+    true,
+  );
+})();"##;
+
 /// Enables WebView2's native swipe navigation (`ICoreWebView2Settings6` on
 /// current Windows 11 runtimes) so the OS-level three-/four-finger and
 /// two-finger edge gestures navigate natively. Older runtimes simply keep
@@ -1331,6 +1407,8 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
                     .initialization_script(crate::adblock::ADBLOCK_COSMETIC_SCRIPT)
                     // Two-finger trackpad swipe back/forward on SPA pages.
                     .initialization_script(SWIPE_NAV_INIT_SCRIPT)
+                    // Spacebar play/pause for the active YouTube Short.
+                    .initialization_script(SHORTS_SPACEBAR_INIT_SCRIPT)
                     .on_navigation(track_tab_navigation(app.clone(), aid.clone()))
                     // Permissions are answered here, never by a native prompt.
                     .on_permission_request({
@@ -1419,6 +1497,8 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
                     .initialization_script(crate::adblock::ADBLOCK_COSMETIC_SCRIPT)
                     // Two-finger trackpad swipe back/forward on SPA pages.
                     .initialization_script(SWIPE_NAV_INIT_SCRIPT)
+                    // Spacebar play/pause for the active YouTube Short.
+                    .initialization_script(SHORTS_SPACEBAR_INIT_SCRIPT)
                     .on_navigation(track_tab_navigation(app.clone(), sid.clone()))
                     .on_permission_request({
                         let handle = app.clone();
@@ -2607,5 +2687,48 @@ mod tests {
             swipe_gesture_for(60.0, 5.0, true, true),
             SwipeGesture::Forward
         );
+    }
+
+    #[test]
+    fn test_shorts_spacebar_init_script_guards() {
+        // The injected script must be strictly scoped to YouTube Shorts, must
+        // never hijack Space while the user types, and must toggle the active
+        // Short's play/pause state.
+        #[cfg(desktop)]
+        {
+            let script = SHORTS_SPACEBAR_INIT_SCRIPT;
+            // Targets the Shorts path on the youtube.com host only.
+            assert!(script.contains("youtube\\.com"));
+            assert!(script.contains("/shorts"));
+            // Ignores editable fields: inputs, textareas, selects and
+            // contenteditable / ARIA textbox regions keep the key.
+            assert!(script.contains("INPUT"));
+            assert!(script.contains("TEXTAREA"));
+            assert!(script.contains("SELECT"));
+            assert!(script.contains("isContentEditable"));
+            assert!(script.contains("[role=\"textbox\"]"));
+            // Only bare Space (no Ctrl/Meta/Alt) is intercepted.
+            assert!(script.contains("Space"));
+            assert!(script.contains("ctrlKey"));
+            assert!(script.contains("metaKey"));
+            assert!(script.contains("altKey"));
+            // Resolves the active Short's <video> and swallows the key.
+            assert!(script.contains("ytd-reel-video-renderer[is-active] video"));
+            assert!(script.contains("readyState"));
+            assert!(script.contains("preventDefault"));
+            assert!(script.contains("stopImmediatePropagation"));
+            // Toggles play/pause and focuses the player for the native HUD.
+            assert!(script.contains("video.paused"));
+            assert!(script.contains("video.play()"));
+            assert!(script.contains("video.pause()"));
+            assert!(script.contains("#player-container"));
+            // Capture-phase listener so it runs before the feed's own handler.
+            assert!(script.contains("window.addEventListener"));
+            assert!(script.contains("keydown"));
+        }
+        #[cfg(not(desktop))]
+        {
+            unreachable!("CI runs on desktop targets");
+        }
     }
 }
