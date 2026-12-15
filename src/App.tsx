@@ -47,6 +47,7 @@ function makeDefaultSnapshot(): BrowserSnapshot {
     split_tab_id: null,
     viewport: { x: 0, y: 0, width: 1360, height: 860 },
     overlay_hidden: false,
+    is_fullscreen: false,
   };
 }
 
@@ -68,6 +69,8 @@ function App() {
   const [aiSidebarOpen, setAiSidebarOpen] = useState(false);
   const [workMode, setWorkMode] = useState(false);
   const [zenMode, setZenMode] = useState(false);
+  // Native OS fullscreen (YouTube HTML5 fullscreen or F11), owned by Rust.
+  const [isFullscreen, setIsFullscreen] = useState(false);
   const [windowActive, setWindowActive] = useState(true);
   const [shieldPopoverOpen, setShieldPopoverOpen] = useState(false);
   const [aboutOpen, setAboutOpen] = useState(false);
@@ -216,6 +219,29 @@ function App() {
       unlisten?.();
     };
   }, [refreshTabs]);
+
+  // Rust owns native fullscreen (WebView2 ContainsFullScreenElementChanged
+  // for page HTML5 fullscreen, the F11 bridge script, and the shell keydown
+  // handler); this event keeps the React chrome in sync so the TopBar and
+  // Sidebar hide the moment fullscreen engages.
+  useEffect(() => {
+    if (!HAS_TAURI) return;
+    invoke("get_browser_fullscreen")
+      .then((value) => setIsFullscreen(Boolean(value)))
+      .catch(console.error);
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void listen("parikaram://fullscreen-changed", (event) => {
+      setIsFullscreen(Boolean(event.payload));
+    }).then((off) => {
+      if (disposed) off();
+      else unlisten = off;
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
 
   // Idle sweeper (Phase 2). The Rust side owns the ten-minute threshold; the
   // renderer only decides *when* to sweep, so hibernation pauses while the
@@ -412,6 +438,9 @@ function App() {
   // Single source of truth for whether native child webviews must be hidden.
   // The spatial start canvas is React-only, so it needs the webviews out of the way.
   const overlayHidden = workMode || commandPaletteOpen || shieldPopoverOpen || downloadsOpen || startSurface || aboutOpen;
+  // Native fullscreen hides all browser chrome; Zen mode hides it too but
+  // keeps the windowed frame.
+  const chromeHidden = zenMode || isFullscreen;
   useEffect(() => {
     if (!HAS_TAURI) return;
     invoke("set_overlay_hidden", { hidden: overlayHidden }).catch(console.error);
@@ -453,6 +482,14 @@ function App() {
           return;
         }
         if (zenMode) setZenMode(false);
+        return;
+      }
+      // F11 toggles native window fullscreen from anywhere in the React
+      // shell; F11 pressed inside a child webview is handled by the injected
+      // fullscreen bridge script on the Rust side.
+      if (e.key === "F11") {
+        e.preventDefault();
+        void invoke("toggle_browser_fullscreen");
         return;
       }
       if (!mod) return;
@@ -588,7 +625,7 @@ function App() {
           </div>
         )}
 
-        {!zenMode && (
+        {!chromeHidden && (
           <TopBar
             snap={snap}
             onRefresh={() => {
@@ -612,12 +649,16 @@ function App() {
           />
         )}
 
-        {!zenMode && !workMode && (
+        {!chromeHidden && !workMode && (
           <BookmarksBar bookmarks={bookmarks} snap={snap} onRefresh={refreshStore} />
         )}
 
-        <main className={`flex min-h-0 flex-1 gap-2 ${zenMode ? "p-1.5" : "px-2 pb-2 pt-1.5"}`}>
-          {!zenMode && !workMode && (
+        <main
+          className={`flex min-h-0 flex-1 gap-2 ${
+            isFullscreen ? "p-0" : zenMode ? "p-1.5" : "px-2 pb-2 pt-1.5"
+          }`}
+        >
+          {!chromeHidden && !workMode && (
             <Sidebar
               snap={snap}
               onRefresh={refreshTabs}
@@ -631,7 +672,11 @@ function App() {
           )}
 
           <section className="viewport-frame flex min-h-0 min-w-0 flex-1">
-            <div className="relative m-[5px] flex min-h-0 min-w-0 flex-1 overflow-hidden rounded-[12px] bg-[var(--viewport-bg)]">
+            <div
+              className={`relative flex min-h-0 min-w-0 flex-1 overflow-hidden bg-[var(--viewport-bg)] ${
+                isFullscreen ? "" : "m-[5px] rounded-[12px]"
+              }`}
+            >
               {workMode ? (
                 <WorkCanvas snap={snap} activeSpaceId={snap.active_space_id} />
               ) : (

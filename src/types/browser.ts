@@ -34,6 +34,7 @@ export interface BrowserSnapshot {
   split_tab_id: string | null;
   viewport: ViewportBounds;
   overlay_hidden: boolean;
+  is_fullscreen: boolean;
 }
 
 /** Reply from `find_in_page`: -1 means the page did not answer in time. */

@@ -48,6 +48,10 @@ pub struct BrowserSnapshot {
     pub split_tab_id: Option<String>,
     pub viewport: ViewportBounds,
     pub overlay_hidden: bool,
+    /// True while the main window is in native OS fullscreen. Child webviews
+    /// then cover the whole window (`0,0` origin) instead of the stored
+    /// viewport rectangle.
+    pub is_fullscreen: bool,
 }
 
 #[allow(dead_code)]
@@ -93,6 +97,29 @@ pub fn compute_pane_rects(
         height: viewport.height,
     });
     (left, right)
+}
+
+/// Bounds the child webviews must actually occupy. In native fullscreen the
+/// panes cover the whole window from the `0,0` origin (the TopBar and Sidebar
+/// are hidden by the React shell); otherwise the stored viewport reported by
+/// the shell is returned unchanged. A window whose logical size has not been
+/// measured yet (`0` width/height) falls back to the stored bounds.
+pub fn compute_effective_viewport_bounds(
+    stored: &ViewportBounds,
+    window_width: f64,
+    window_height: f64,
+    is_fullscreen: bool,
+) -> ViewportBounds {
+    if is_fullscreen && window_width > 0.0 && window_height > 0.0 {
+        ViewportBounds {
+            x: 0.0,
+            y: 0.0,
+            width: window_width,
+            height: window_height,
+        }
+    } else {
+        stored.clone()
+    }
 }
 
 /// Internal URL for the React spatial start canvas. Tabs pointing here never
@@ -175,6 +202,10 @@ pub struct BrowserInner {
     pub split_tab_id: Option<String>,
     pub viewport: ViewportBounds,
     pub overlay_hidden: bool,
+    pub is_fullscreen: bool,
+    /// Mirror of the focused child webview's WebView2
+    /// `ContainsFullScreenElement` flag (HTML5 fullscreen inside the page).
+    pub is_content_fullscreen: bool,
 }
 
 impl Default for BrowserInner {
@@ -211,6 +242,8 @@ impl Default for BrowserInner {
                 height: 860.0,
             },
             overlay_hidden: false,
+            is_fullscreen: false,
+            is_content_fullscreen: false,
         }
     }
 }
@@ -232,6 +265,7 @@ impl BrowserState {
             split_tab_id: inner.split_tab_id.clone(),
             viewport: inner.viewport.clone(),
             overlay_hidden: inner.overlay_hidden,
+            is_fullscreen: inner.is_fullscreen,
         }
     }
 }
@@ -696,6 +730,127 @@ fn install_context_menu(app: &AppHandle, webview: &tauri::Webview) {
 #[cfg(not(windows))]
 fn install_context_menu(_app: &AppHandle, _webview: &tauri::Webview) {}
 
+/// Bridge script for child webviews: F11 pressed inside a page toggles
+/// Parikaram's native fullscreen, and the `fullscreenchange` event syncs the
+/// HTML5 fullscreen state to the host (a cross-platform fallback for macOS
+/// WKWebView; on Windows the native `ContainsFullScreenElementChanged` event
+/// also fires, and the double apply is harmless because
+/// `apply_fullscreen_state` early-returns on no-op transitions). The invoke
+/// call is guarded so the script is a no-op if `__TAURI_INTERNALS__` is ever
+/// missing from the injected attributes.
+const FULLSCREEN_INIT_SCRIPT: &str = r#"
+(() => {
+  const notify = (cmd, args) => {
+    try {
+      const internals = window.__TAURI_INTERNALS__;
+      if (internals && typeof internals.invoke === "function") {
+        internals.invoke(cmd, args ?? null);
+      }
+    } catch (_) {}
+  };
+  window.addEventListener(
+    "keydown",
+    (event) => {
+      if (event.key === "F11") {
+        event.preventDefault();
+        event.stopPropagation();
+        notify("toggle_browser_fullscreen");
+      }
+    },
+    true,
+  );
+  document.addEventListener("fullscreenchange", () => {
+    notify("set_browser_fullscreen", {
+      fullscreen: Boolean(document.fullscreenElement),
+    });
+  });
+})();
+"#;
+
+/// Enters or leaves true OS fullscreen: flips the state flag, asks the main
+/// window to go fullscreen, re-syncs the child webviews with the effective
+/// (fullscreen = `0,0` full-window) bounds and tells the React shell to hide
+/// or restore the TopBar and Sidebar. No-op when the state already matches,
+/// so the WebView2 event and the page `fullscreenchange` fallback can both
+/// fire without ping-ponging.
+pub fn apply_fullscreen_state(app: &AppHandle, fullscreen: bool) {
+    let Some(state) = app.try_state::<BrowserState>() else {
+        return;
+    };
+    {
+        let Ok(mut inner) = state.0.lock() else {
+            return;
+        };
+        if inner.is_fullscreen == fullscreen {
+            return;
+        }
+        inner.is_fullscreen = fullscreen;
+    }
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.set_fullscreen(fullscreen);
+    }
+    let snap = state.snapshot();
+    #[cfg(desktop)]
+    sync_native_webviews(app, &snap);
+    use tauri::Emitter;
+    let _ = app.emit("parikaram://fullscreen-changed", fullscreen);
+}
+
+/// Watches WebView2's `ContainsFullScreenElementChanged` so a page's HTML5
+/// fullscreen request (YouTube's player button, Esc to exit, …) enters true
+/// OS fullscreen instead of only filling the child webview's existing bounds.
+#[cfg(windows)]
+fn install_fullscreen_watcher(app: &AppHandle, webview: &tauri::Webview) {
+    use webview2_com::{
+        ContainsFullScreenElementChangedEventHandler, Microsoft::Web::WebView2::Win32::*,
+    };
+
+    // The COM handler must be `'static`, so the closure owns an AppHandle
+    // clone and a clone of the core interface instead of borrowing.
+    let app = app.clone();
+    let _ = webview.with_webview(move |platform| {
+        let controller = platform.controller();
+        // SAFETY: `with_webview` runs on the UI thread that created these COM
+        // objects, which is the only thread allowed to touch them.
+        unsafe {
+            let Ok(core) = controller.CoreWebView2() else {
+                return;
+            };
+            let core_for_handler = core.clone();
+            let handler = ContainsFullScreenElementChangedEventHandler::create(Box::new(
+                move |_sender: Option<ICoreWebView2>, _user: Option<windows::core::IUnknown>| {
+                    let mut contains = windows::core::BOOL::default();
+                    if core_for_handler
+                        .ContainsFullScreenElement(&mut contains)
+                        .is_err()
+                    {
+                        return Ok(());
+                    }
+                    let contains = contains.as_bool();
+                    if let Some(state) = app.try_state::<BrowserState>() {
+                        if let Ok(mut inner) = state.0.lock() {
+                            inner.is_content_fullscreen = contains;
+                        }
+                    }
+                    apply_fullscreen_state(&app, contains);
+                    Ok(())
+                },
+            ));
+            // The event lives on the base `ICoreWebView2` interface, so no
+            // versioned-interface cast is needed.
+            let mut token = 0i64;
+            if let Err(error) = core.add_ContainsFullScreenElementChanged(&handler, &mut token) {
+                eprintln!("[fullscreen] failed to attach watcher: {error}");
+            }
+        }
+    });
+}
+
+/// Non-Windows platforms have no `ContainsFullScreenElementChanged` hook; the
+/// injected `fullscreenchange` fallback covers them instead.
+#[cfg(not(windows))]
+fn install_fullscreen_watcher(_app: &AppHandle, _webview: &tauri::Webview) {}
+
 #[cfg(desktop)]
 pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
     use tauri::webview::WebviewBuilder;
@@ -716,8 +871,23 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
         eprintln!("[sync] no window main!");
         return;
     };
-    let (primary_rect, split_rect) =
-        compute_pane_rects(&snap.viewport, snap.split_tab_id.is_some());
+    // In native fullscreen the panes must cover the whole window from the
+    // `0,0` origin, not the stored viewport which still carries the TopBar /
+    // Sidebar offsets of the windowed layout.
+    let window_logical = window
+        .inner_size()
+        .map(|size| {
+            let scale = window.scale_factor().unwrap_or(1.0);
+            (size.width as f64 / scale, size.height as f64 / scale)
+        })
+        .unwrap_or((0.0, 0.0));
+    let effective = compute_effective_viewport_bounds(
+        &snap.viewport,
+        window_logical.0,
+        window_logical.1,
+        snap.is_fullscreen,
+    );
+    let (primary_rect, split_rect) = compute_pane_rects(&effective, snap.split_tab_id.is_some());
 
     // Every webview of the active profile shares one data directory, so tabs see
     // each other's cookies, and no other profile can read them.
@@ -805,6 +975,7 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
                         tauri::utils::config::BackgroundThrottlingPolicy::Throttle,
                     )
                     .initialization_script(NEW_TAB_CLICK_SCRIPT)
+                    .initialization_script(FULLSCREEN_INIT_SCRIPT)
                     .on_navigation(track_tab_navigation(app.clone(), aid.clone()))
                     // Permissions are answered here, never by a native prompt.
                     .on_permission_request({
@@ -841,6 +1012,7 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
                         // Filter requests natively, before any page script runs.
                         crate::request_guard::install(app, &webview, aid);
                         install_context_menu(app, &webview);
+                        install_fullscreen_watcher(app, &webview);
                     }
                     Err(e) => eprintln!("Failed to add primary child webview {}: {}", label, e),
                 }
@@ -883,6 +1055,7 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
                         tauri::utils::config::BackgroundThrottlingPolicy::Throttle,
                     )
                     .initialization_script(NEW_TAB_CLICK_SCRIPT)
+                    .initialization_script(FULLSCREEN_INIT_SCRIPT)
                     .on_navigation(track_tab_navigation(app.clone(), sid.clone()))
                     .on_permission_request({
                         let handle = app.clone();
@@ -917,6 +1090,7 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
                         Ok(webview) => {
                             crate::request_guard::install(app, &webview, sid);
                             install_context_menu(app, &webview);
+                            install_fullscreen_watcher(app, &webview);
                         }
                         Err(e) => {
                             eprintln!("Failed to add split child webview tab-{}: {}", sid, e)
@@ -1218,6 +1392,23 @@ pub async fn set_overlay_hidden(
     inner.overlay_hidden = hidden;
     drop(inner);
     sync_and_snapshot!(&app, &state)
+}
+
+#[tauri::command]
+pub fn set_browser_fullscreen(app: AppHandle, fullscreen: bool) {
+    apply_fullscreen_state(&app, fullscreen);
+}
+
+#[tauri::command]
+pub fn toggle_browser_fullscreen(app: AppHandle, state: tauri::State<'_, BrowserState>) -> bool {
+    let next = !state.snapshot().is_fullscreen;
+    apply_fullscreen_state(&app, next);
+    next
+}
+
+#[tauri::command]
+pub fn get_browser_fullscreen(state: tauri::State<'_, BrowserState>) -> bool {
+    state.snapshot().is_fullscreen
 }
 
 #[tauri::command]
@@ -1773,6 +1964,34 @@ mod tests {
         let index = inner.tabs.iter().position(|t| t.id == id).unwrap();
         inner.tabs[index].pinned = true;
         assert!(inner.tabs[index].pinned);
+    }
+
+    #[test]
+    fn test_compute_effective_viewport_bounds_fullscreen_and_windowed() {
+        let stored = ViewportBounds {
+            x: 240.0,
+            y: 64.0,
+            width: 1120.0,
+            height: 796.0,
+        };
+        // Windowed mode returns the shell-reported bounds unchanged.
+        let windowed = compute_effective_viewport_bounds(&stored, 1360.0, 860.0, false);
+        assert_eq!(windowed, stored);
+        // Fullscreen covers the whole window from the origin.
+        let full = compute_effective_viewport_bounds(&stored, 1360.0, 860.0, true);
+        assert_eq!(
+            full,
+            ViewportBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 1360.0,
+                height: 860.0,
+            }
+        );
+        // A window whose logical size has not been measured falls back to the
+        // stored bounds instead of collapsing the panes to zero.
+        let fallback = compute_effective_viewport_bounds(&stored, 0.0, 0.0, true);
+        assert_eq!(fallback, stored);
     }
 
     #[test]

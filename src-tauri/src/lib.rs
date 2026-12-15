@@ -66,6 +66,8 @@ pub fn run() {
                     height: 860.0,
                 },
                 overlay_hidden: false,
+                is_fullscreen: false,
+                is_content_fullscreen: false,
             };
 
             // Load persisted spaces
@@ -177,6 +179,9 @@ pub fn run() {
             browser::set_split_tabs,
             browser::set_viewport_bounds,
             browser::set_overlay_hidden,
+            browser::set_browser_fullscreen,
+            browser::toggle_browser_fullscreen,
+            browser::get_browser_fullscreen,
             browser::reload_tab,
             browser::go_back_tab,
             browser::go_forward_tab,
