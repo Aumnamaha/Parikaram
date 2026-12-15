@@ -718,15 +718,54 @@ fn unique_download_path(directory: &std::path::Path, file_name: &str) -> std::pa
 // â”€â”€ "Open link in new tab" routing â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 /// Capture-phase click router injected into every child webview. Middle-click
-/// and Ctrl/Cmd+Click on a link are re-routed through `window.open`, which the
-/// platform webview reports back as a new-window request that `on_new_window`
-/// turns into a Parikaram tab. This keeps the behaviour identical on WebView2
-/// and WKWebView and stops either backend from spawning an unmanaged popup.
+/// and Ctrl/Cmd+Click on a link are delivered to the Parikaram host through
+/// the WebView2 `WebMessageReceived` bridge: `window.chrome.webview.postMessage`
+/// works in EVERY frame - including cross-origin sandboxed iframes - even with
+/// `withGlobalTauri: false` (external pages never get `__TAURI_INTERNALS__`,
+/// which stays only as an availability-checked fallback). The click is only
+/// cancelled once the bridge actually delivered the URL - otherwise native
+/// handling (`NewWindowRequested` -> Parikaram tab) keeps its chance, so a
+/// click is never silently swallowed.
 #[cfg(desktop)]
 const NEW_TAB_CLICK_SCRIPT: &str = r#"
 (() => {
   if (window.__parikaramNewTabRouter) return;
   window.__parikaramNewTabRouter = true;
+  // Universal IPC bridge to the Parikaram host (see
+  // AUTH_IFRAME_ESCAPE_INIT_SCRIPT for the full rationale). Returns true
+  // only when the URL was actually delivered to the host.
+  const sendOpenNewTab = (raw) => {
+    let resolved = null;
+    try {
+      resolved = new URL(String(raw), window.location.href).href;
+    } catch (_) {
+      return false;
+    }
+    if (!/^https?:/i.test(resolved)) return false;
+    try {
+      if (
+        window.chrome &&
+        window.chrome.webview &&
+        typeof window.chrome.webview.postMessage === "function"
+      ) {
+        window.chrome.webview.postMessage(
+          JSON.stringify({ __parikaram_open_tab: resolved })
+        );
+        return true;
+      }
+    } catch (_) {}
+    try {
+      const internals = window.__TAURI_INTERNALS__;
+      if (internals && typeof internals.invoke === "function") {
+        const result = internals.invoke("open_url_in_new_tab", { url: resolved });
+        if (result && typeof result.catch === "function") {
+          result.catch(function () {});
+        }
+        return true;
+      }
+    } catch (_) {}
+    return false;
+  };
   const anchorFrom = (event) => {
     const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
     for (const node of path) {
@@ -747,9 +786,11 @@ const NEW_TAB_CLICK_SCRIPT: &str = r#"
     const anchor = anchorFrom(event);
     if (!anchor) return;
     if (!routable(anchor.href)) return;
+    // Only swallow the click once the bridge delivered the URL; otherwise
+    // native handling (NewWindowRequested -> Parikaram tab) proceeds.
+    if (!sendOpenNewTab(anchor.href)) return;
     event.preventDefault();
     event.stopPropagation();
-    window.open(anchor.href, '_blank');
   };
   window.addEventListener('auxclick', route, true);
   window.addEventListener('click', route, true);
@@ -1383,22 +1424,28 @@ const SHORTS_SPACEBAR_INIT_SCRIPT: &str = r##"
 /// account" targets (`accounts.google.com/AddSession`, `AccountChooser`,
 /// `ServiceLogin`, â€¦) inside hidden iframes: no `NewWindowRequested` ever
 /// fires for them, so the sign-in UI is invisible and multi-account login
-/// silently fails. Escape layers:
+/// silently fails. Escape layers - all IPC goes through the WebView2
+/// `WebMessageReceived` bridge (`window.chrome.webview.postMessage` exists
+/// in EVERY frame, including cross-origin sandboxed `ogs.google.com` iframes,
+/// even with `withGlobalTauri: false`; `__TAURI_INTERNALS__` is only an
+/// availability-checked fallback):
 /// 0. on top-level `*.google.com` pages (mail / drive / calendar / docs),
 ///    `window.open` and `HTMLAnchorElement.prototype.click` are wrapped so
-///    programmatic `accounts.google.com` auth opens navigate visibly via
-///    `window.location.assign` instead of spawning an invisible popup;
+///    programmatic auth-host opens go through the bridge to a visible
+///    foreground tab (native `NewWindowRequested` handling is kept as the
+///    fallback when the bridge is unavailable), and sandboxed
+///    `ogs.google.com` switcher iframes missing `allow-popups` get the token
+///    repaired at runtime;
 /// 1. an iframe that itself navigated to an `accounts.google.com` auth URL
-///    re-requests it via `window.open`, so the new-window router promotes
-///    it to a visible foreground tab;
-/// 2. inside `ogs.google.com` switcher frames, `window.open` is wrapped so
-///    auth URLs are re-issued as native `window.open` calls with the URL
-///    resolved against the frame's own location - WebView2 then raises
-///    `NewWindowRequested`, which `install_direct_new_window_handler`
-///    catches synchronously and routes to a visible foreground tab.
-///    Top-frame navigation is NEVER used in these sandboxed frames (they
-///    lack `allow-top-navigation`, so a cross-origin top navigation throws
-///    a `SecurityError`);
+///    re-requests it via the bridge (fallback: plain `window.open`), so it
+///    opens as a visible foreground tab;
+/// 2. inside `ogs.google.com` / `accounts.google.com` switcher frames,
+///    capture-phase clicks, `window.open` and detached-anchor clicks on
+///    auth/switcher hosts (or any `target="_blank"`) are bridged straight to
+///    the host via `sendOpenNewTab`; a click is only swallowed once the
+///    bridge actually delivered the URL. Top-frame navigation is NEVER used
+///    in these sandboxed frames (they lack `allow-top-navigation`, so a
+///    cross-origin top navigation throws a `SecurityError`);
 /// 3. `<form target="_blank">` submits aimed at `accounts.google.com` are
 ///    retargeted to `_top` so `AddSession` / `AccountChooser` navigate
 ///    visibly. Every tab shares the profile `data_directory` cookie jar and
@@ -1408,11 +1455,63 @@ const AUTH_IFRAME_ESCAPE_INIT_SCRIPT: &str = r##"
 (() => {
   if (window.__parikaramAuthEscape) return;
   window.__parikaramAuthEscape = true;
+  // Universal IPC bridge to the Parikaram host. On Windows WebView2,
+  // window.chrome.webview.postMessage exists in EVERY frame - including
+  // cross-origin sandboxed ogs.google.com iframes - even with
+  // withGlobalTauri: false (external pages never get __TAURI_INTERNALS__).
+  // The host receives it via ICoreWebView2::WebMessageReceived and opens
+  // the URL as a foreground tab. Returns true only when the URL was
+  // actually delivered; callers must NOT swallow a click when it returns
+  // false (native handling then keeps its chance).
+  const sendOpenNewTab = (raw) => {
+    let resolved = null;
+    try {
+      resolved = new URL(String(raw), window.location.href).href;
+    } catch (_) {
+      return false;
+    }
+    if (!/^https?:/i.test(resolved)) return false;
+    try {
+      if (
+        window.chrome &&
+        window.chrome.webview &&
+        typeof window.chrome.webview.postMessage === "function"
+      ) {
+        window.chrome.webview.postMessage(
+          JSON.stringify({ __parikaram_open_tab: resolved })
+        );
+        return true;
+      }
+    } catch (_) {}
+    try {
+      const internals = window.__TAURI_INTERNALS__;
+      if (internals && typeof internals.invoke === "function") {
+        const result = internals.invoke("open_url_in_new_tab", { url: resolved });
+        if (result && typeof result.catch === "function") {
+          result.catch(function () {});
+        }
+        return true;
+      }
+    } catch (_) {}
+    return false;
+  };
   const AUTH_PATH = /\/(AddSession|AccountChooser|ServiceLogin|InteractiveLogin|SignOutOptions|Logout|o\/oauth2\/|signin\/v2)/i;
   const isAuthUrl = (raw) => {
     try {
       const u = new URL(String(raw), window.location.href);
       return /(^|\.)accounts\.google\.com$/i.test(u.hostname) && AUTH_PATH.test(u.pathname);
+    } catch (_) {
+      return false;
+    }
+  };
+  // Google auth/switcher hosts: "Manage your Google Account" links point at
+  // myaccount.google.com, "Sign in" / "Add another account" at
+  // accounts.google.com, the One-Bar switcher iframe itself at
+  // ogs.google.com, and consent flows at consent.google.com.
+  const isGoogleAuthHost = (raw) => {
+    try {
+      const u = new URL(String(raw), window.location.href);
+      return /(^|\.)(accounts|myaccount|consent|ogs)\.google\.com$/i.test(u.hostname);
     } catch (_) {
       return false;
     }
@@ -1424,10 +1523,13 @@ const AUTH_IFRAME_ESCAPE_INIT_SCRIPT: &str = r##"
     return;
   }
   // 0) Top-level *.google.com pages (mail / drive / calendar / docs):
-  // "Sign in" / "Add another account" clicks can call window.open(...) or
-  // click a detached <a target="_blank"> pointing at accounts.google.com.
-  // Parikaram's child webviews have no browser popup shell, so intercept
-  // both and navigate visibly in this same tab (same cookie jar).
+  // programmatic window.open(...) / detached <a target="_blank"> clicks at
+  // Google auth hosts go through the WebMessage bridge to a visible
+  // foreground tab (native NewWindowRequested handling is kept as the
+  // fallback when the bridge is unavailable). Also repairs sandboxed
+  // ogs.google.com switcher iframes whose sandbox attribute omits
+  // allow-popups - without it Chromium blocks <a target="_blank"> and
+  // window.open inside the iframe BEFORE NewWindowRequested can fire.
   if (window === window.top) {
     let isGoogle = false;
     try {
@@ -1438,12 +1540,7 @@ const AUTH_IFRAME_ESCAPE_INIT_SCRIPT: &str = r##"
       try {
         window.open = function () {
           const raw = arguments.length > 0 ? arguments[0] : null;
-          if (raw != null && isAuthUrl(raw)) {
-            try {
-              window.location.assign(new URL(String(raw), window.location.href).href);
-            } catch (_) {
-              nativeOpen(String(raw), "_blank");
-            }
+          if (raw != null && (isAuthUrl(raw) || isGoogleAuthHost(raw)) && sendOpenNewTab(raw)) {
             return null;
           }
           return nativeOpen.apply(window, arguments);
@@ -1456,16 +1553,49 @@ const AUTH_IFRAME_ESCAPE_INIT_SCRIPT: &str = r##"
           try {
             target = String(this.getAttribute ? this.getAttribute("target") || "" : "").toLowerCase();
           } catch (_) {}
-          if (target !== "" && target !== "_self" && isAuthUrl(this.href || "")) {
-            try {
-              window.location.assign(new URL(String(this.href), window.location.href).href);
-            } catch (_) {
-              nativeAnchorClick.apply(this, arguments);
-            }
+          const anchorHref = this.href || "";
+          if (
+            target !== "" &&
+            target !== "_self" &&
+            (isAuthUrl(anchorHref) || isGoogleAuthHost(anchorHref)) &&
+            sendOpenNewTab(anchorHref)
+          ) {
             return;
           }
           return nativeAnchorClick.apply(this, arguments);
         };
+      } catch (_) {}
+      const repairSwitcherIframes = () => {
+        let frames = [];
+        try {
+          frames = document.querySelectorAll("iframe");
+        } catch (_) {
+          return;
+        }
+        for (const frame of frames) {
+          let src = "";
+          let sandbox = null;
+          try {
+            src = frame.getAttribute("src") || "";
+            sandbox = frame.getAttribute("sandbox");
+          } catch (_) {}
+          if (!/ogs\.google\.com/.test(src) || sandbox == null) continue;
+          if (/allow-popups/i.test(sandbox)) continue;
+          try {
+            // Sandbox tokens can only be ADDED at runtime, never removed.
+            frame.setAttribute("sandbox", sandbox + " allow-popups");
+          } catch (_) {}
+        }
+      };
+      repairSwitcherIframes();
+      try {
+        const observer = new MutationObserver(repairSwitcherIframes);
+        observer.observe(document.documentElement, {
+          subtree: true,
+          childList: true,
+          attributes: true,
+          attributeFilter: ["sandbox", "src"],
+        });
       } catch (_) {}
     }
     return;
@@ -1482,42 +1612,91 @@ const AUTH_IFRAME_ESCAPE_INIT_SCRIPT: &str = r##"
       if (window.sessionStorage.getItem("__parikaramAuthEscaped")) return;
       window.sessionStorage.setItem("__parikaramAuthEscaped", "1");
     } catch (_) {}
-    // Cross-origin window.open is permitted; WebView2 routes it to
-    // NewWindowRequested, which Parikaram turns into a foreground tab.
-    try {
-      window.open(href, "_blank");
-    } catch (_) {}
+    // Prefer the WebMessage bridge (works even inside sandboxed frames);
+    // fall back to a plain window.open so WebView2's NewWindowRequested
+    // router can still pick it up when the bridge is unavailable.
+    if (!sendOpenNewTab(href)) {
+      try {
+        window.open(href, "_blank");
+      } catch (_) {}
+    }
     return;
   }
-  // 2) Google One-Bar account switcher iframe (ogs.google.com): wrap
-  // window.open so any auth URL the switcher opens (AddSession /
-  // AccountChooser / ServiceLogin) is re-issued as a native window.open
-  // with the URL resolved against the frame's own location. WebView2 then
-  // raises NewWindowRequested synchronously, which
-  // install_direct_new_window_handler turns into a visible foreground tab
-  // sharing the profile cookie jar. Top-frame navigation is NEVER used in
-  // this sandboxed frame: the iframe lacks allow-top-navigation, so a
-  // cross-origin top navigation throws a SecurityError.
+  // 2) Google One-Bar account switcher frames (ogs.google.com and
+  // accounts.google.com): cross-origin sandboxed frames where plain
+  // <a target="_blank"> clicks and window.open can be blocked BEFORE
+  // NewWindowRequested ever fires. Every switcher interaction is bridged
+  // straight to the host through sendOpenNewTab (WebView2
+  // WebMessageReceived -> foreground tab): capture-phase clicks, window.open
+  // and detached-anchor clicks alike. A click is only swallowed once the
+  // bridge actually delivered the URL. Top-frame navigation is NEVER used in
+  // these frames: the sandbox lacks allow-top-navigation, so a cross-origin
+  // top navigation throws a SecurityError.
   let onSwitcher = false;
   try {
-    onSwitcher = /(^|\.)ogs\.google\.com$/i.test(window.location.hostname);
+    onSwitcher =
+      /(^|\.)ogs\.google\.com$/i.test(window.location.hostname) ||
+      /(^|\.)accounts\.google\.com$/i.test(window.location.hostname);
   } catch (_) {}
   if (!onSwitcher) return;
+  const wantsBridge = (target, linkHref) =>
+    (target !== "" && target !== "_self") ||
+    isAuthUrl(linkHref) ||
+    isGoogleAuthHost(linkHref);
   const nativeOpen = window.open.bind(window);
   try {
     window.open = function () {
       const raw = arguments.length > 0 ? arguments[0] : null;
-      if (raw != null && isAuthUrl(raw)) {
-        let resolved = String(raw);
-        try {
-          resolved = new URL(String(raw), window.location.href).href;
-        } catch (_) {}
-        nativeOpen(resolved, "_blank");
-        return null;
+      if (raw != null && (isAuthUrl(raw) || isGoogleAuthHost(raw))) {
+        if (sendOpenNewTab(raw)) return null;
       }
       return nativeOpen.apply(window, arguments);
     };
   } catch (_) {}
+  const nativeAnchorClick = HTMLAnchorElement.prototype.click;
+  try {
+    HTMLAnchorElement.prototype.click = function () {
+      let target = "";
+      try {
+        target = String(this.getAttribute ? this.getAttribute("target") || "" : "").toLowerCase();
+      } catch (_) {}
+      const anchorHref = this.href || "";
+      if (wantsBridge(target, anchorHref) && sendOpenNewTab(anchorHref)) {
+        return;
+      }
+      return nativeAnchorClick.apply(this, arguments);
+    };
+  } catch (_) {}
+  // Capture-phase clicks inside the switcher: "Manage your Google Account"
+  // (<a href="https://myaccount.google.com/..." target="_blank">), "Sign in"
+  // and "Add another account" links all route through the bridge.
+  document.addEventListener(
+    "click",
+    (event) => {
+      const path = typeof event.composedPath === "function" ? event.composedPath() : [];
+      let anchor = null;
+      for (const node of path) {
+        if (node && typeof node.closest === "function") {
+          anchor = node.closest("a[href]");
+          if (anchor) break;
+        }
+      }
+      if (!anchor || event.defaultPrevented) return;
+      let target = "";
+      try {
+        target = String(anchor.getAttribute("target") || "").toLowerCase();
+      } catch (_) {}
+      const anchorHref = anchor.href || "";
+      if (!wantsBridge(target, anchorHref)) return;
+      // Only swallow the click once the bridge delivered the URL; otherwise
+      // native handling (NewWindowRequested) still gets its chance.
+      if (sendOpenNewTab(anchorHref)) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    },
+    true,
+  );
   // 3) <form target="_blank"> submits aimed at accounts.google.com would
   // spawn an invisible popup; retarget them to _top so Google's
   // AddSession / AccountChooser form submission navigates visibly.
@@ -1704,6 +1883,84 @@ fn install_direct_new_window_handler(app: &AppHandle, webview: &tauri::Webview) 
 
 #[cfg(not(windows))]
 fn install_direct_new_window_handler(_app: &AppHandle, _webview: &tauri::Webview) {}
+
+/// Extracts the foreground-tab URL from a WebView2 web message payload sent
+/// by the injected click/auth scripts
+/// (`{"__parikaram_open_tab": "https://..."}`). Only real http(s) URLs are
+/// accepted; `javascript:`, `file:`, `about:` and malformed payloads are
+/// rejected.
+fn extract_parikaram_open_tab_url(payload: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(payload.trim()).ok()?;
+    let url = value.get("__parikaram_open_tab")?.as_str()?.trim();
+    if is_openable_tab_url(url) {
+        Some(url.to_string())
+    } else {
+        None
+    }
+}
+
+/// Windows WebView2 web-message bridge: receives
+/// `{"__parikaram_open_tab": "https://..."}` messages posted by the injected
+/// click/auth scripts from ANY frame - including cross-origin sandboxed
+/// `ogs.google.com` iframes, whose `window.open` / `<a target="_blank">`
+/// calls are blocked by Chromium's iframe sandbox before
+/// `NewWindowRequested` can fire - and opens them as visible foreground tabs
+/// sharing the profile `data_directory` cookie jar.
+#[cfg(windows)]
+fn install_web_message_bridge(app: &AppHandle, webview: &tauri::Webview) {
+    use webview2_com::{
+        take_pwstr,
+        Microsoft::Web::WebView2::Win32::{
+            ICoreWebView2, ICoreWebView2WebMessageReceivedEventArgs,
+        },
+        WebMessageReceivedEventHandler,
+    };
+    use windows::core::PWSTR;
+
+    // The COM handler must be `'static`, so the closure owns a clone.
+    let app = app.clone();
+    let _ = webview.with_webview(move |platform| {
+        // SAFETY: `with_webview` runs on the UI thread that created these COM
+        // objects, which is the only thread allowed to touch them.
+        unsafe {
+            let Ok(core) = platform.controller().CoreWebView2() else {
+                return;
+            };
+            let app_for_handler = app.clone();
+            let handler = WebMessageReceivedEventHandler::create(Box::new(
+                move |_sender: Option<ICoreWebView2>,
+                      args: Option<ICoreWebView2WebMessageReceivedEventArgs>| {
+                    let Some(args) = args else {
+                        return Ok(());
+                    };
+                    let mut message = PWSTR::null();
+                    let payload = if args.TryGetWebMessageAsString(&mut message).is_ok() {
+                        take_pwstr(message)
+                    } else {
+                        let mut json = PWSTR::null();
+                        if args.WebMessageAsJson(&mut json).is_ok() {
+                            take_pwstr(json)
+                        } else {
+                            String::new()
+                        }
+                    };
+                    if let Some(url) = extract_parikaram_open_tab_url(payload.as_str()) {
+                        eprintln!("[web-message] bridge -> foreground tab: {url}");
+                        schedule_open_url_in_new_tab(&app_for_handler, url);
+                    }
+                    Ok(())
+                },
+            ));
+            let mut token = 0i64;
+            if let Err(error) = core.add_WebMessageReceived(&handler, &mut token) {
+                eprintln!("[web-message] failed to attach WebMessageReceived bridge: {error}");
+            }
+        }
+    });
+}
+
+#[cfg(not(windows))]
+fn install_web_message_bridge(_app: &AppHandle, _webview: &tauri::Webview) {}
 
 #[cfg(desktop)]
 pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
@@ -1930,6 +2187,10 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
                         // sandboxed `ogs.google.com` switcher popups that wry's
                         // deferred path drops, and routes them to foreground tabs.
                         install_direct_new_window_handler(app, &webview);
+                        // WebView2 web-message bridge: delivers URLs posted by
+                        // the injected scripts from ANY frame, including
+                        // sandboxed switcher iframes.
+                        install_web_message_bridge(app, &webview);
                     }
                     Err(e) => eprintln!("Failed to add primary child webview {}: {}", label, e),
                 }
@@ -2057,6 +2318,9 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
                             // Same synchronous NewWindowRequested interceptor
                             // as the primary pane.
                             install_direct_new_window_handler(app, &webview);
+                            // Same WebView2 web-message bridge as the primary
+                            // pane.
+                            install_web_message_bridge(app, &webview);
                         }
                         Err(e) => {
                             eprintln!("Failed to add split child webview tab-{}: {}", sid, e)
@@ -3107,10 +3371,10 @@ mod tests {
     #[test]
     fn test_auth_iframe_escape_script_guards() {
         // The escape script must match only accounts.google.com multi-account
-        // auth paths, re-request iframe-navigated URLs via window.open so the
-        // new-window router promotes them to a foreground tab, intercept
-        // top-level *.google.com window.open / anchor clicks, and NEVER touch
-        // top-frame navigation from sandboxed subframes.
+        // auth paths, bridge them to a foreground Parikaram tab via the
+        // WebView2 web-message channel, intercept top-level *.google.com
+        // window.open / anchor clicks, and NEVER touch top-frame navigation
+        // from sandboxed subframes.
         assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("window === window.top"));
         assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("accounts\\.google\\.com"));
         assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("AddSession"));
@@ -3126,10 +3390,18 @@ mod tests {
         // retargeted to _top so AddSession / AccountChooser navigate visibly.
         assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("form.target = \"_top\""));
         // Top-level *.google.com pages wrap window.open AND anchor clicks so
-        // programmatic auth opens navigate visibly in the same tab.
+        // programmatic auth opens are bridged to a foreground Parikaram tab.
         assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("google\\.com"));
         assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("HTMLAnchorElement.prototype.click"));
-        assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("location.assign"));
+        // The WebView2 web-message bridge is the primary IPC channel: it
+        // delivers URLs to the host from every frame (even with
+        // `withGlobalTauri: false`), and the sandbox-repair pass adds
+        // allow-popups to the switcher iframe when possible.
+        assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("window.chrome.webview.postMessage"));
+        assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("__parikaram_open_tab"));
+        assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("sendOpenNewTab"));
+        assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("allow-popups"));
+        assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("node.closest(\"a[href]\")"));
         // Sandboxed ogs.google.com frames lack allow-top-navigation: any
         // top-frame navigation attempt from the script would throw a
         // SecurityError, so it must never appear.
@@ -3425,6 +3697,63 @@ mod tests {
         #[cfg(not(desktop))]
         {
             unreachable!("CI runs on desktop targets");
+        }
+    }
+
+    #[test]
+    fn test_new_tab_click_script_web_message_bridge() {
+        // With `withGlobalTauri: false`, external pages never receive
+        // `__TAURI_INTERNALS__`, so the click router must deliver URLs via
+        // the WebView2 web-message bridge (which works in every frame) and
+        // only cancel a click once the bridge actually accepted the URL.
+        #[cfg(desktop)]
+        {
+            let script = NEW_TAB_CLICK_SCRIPT;
+            // Primary IPC: the WebView2 web-message bridge payload.
+            assert!(script.contains("__parikaram_open_tab"));
+            assert!(script.contains("window.chrome.webview.postMessage"));
+            assert!(script.contains("sendOpenNewTab"));
+            // The click is only cancelled after successful delivery.
+            assert!(script.contains("if (!sendOpenNewTab(anchor.href)) return;"));
+            // Tauri IPC remains only as an availability-checked fallback.
+            assert!(script.contains("__TAURI_INTERNALS__"));
+        }
+        #[cfg(not(desktop))]
+        {
+            unreachable!("CI runs on desktop targets");
+        }
+    }
+
+    #[test]
+    fn test_extract_parikaram_open_tab_url() {
+        // Valid bridge payloads extract the http(s) URL.
+        assert_eq!(
+            extract_parikaram_open_tab_url(
+                r#"{"__parikaram_open_tab":"https://myaccount.google.com/?authuser=1"}"#
+            )
+            .as_deref(),
+            Some("https://myaccount.google.com/?authuser=1")
+        );
+        assert_eq!(
+            extract_parikaram_open_tab_url(r#"{"__parikaram_open_tab":"http://example.com/x"}"#)
+                .as_deref(),
+            Some("http://example.com/x")
+        );
+        // Hostile / malformed payloads are rejected.
+        for payload in [
+            r#"{"__parikaram_open_tab":"javascript:alert(1)"}"#,
+            r#"{"__parikaram_open_tab":"file:///c:/windows/win.ini"}"#,
+            r#"{"__parikaram_open_tab":"about:blank"}"#,
+            r#"{"__parikaram_open_tab":""}"#,
+            r#"{"other":1}"#,
+            r#"not json at all"#,
+            r#"{"__parikaram_open_tab":42}"#,
+        ] {
+            assert_eq!(
+                extract_parikaram_open_tab_url(payload),
+                None,
+                "must reject: {payload}"
+            );
         }
     }
 }
