@@ -407,6 +407,68 @@ fn track_tab_navigation(
     }
 }
 
+/// Derives a readable tab title from a URL (host without `www.`) used as the
+/// fallback when a page finishes loading without ever reporting a document
+/// title, so the sidebar never keeps the `Loading...` placeholder.
+#[cfg(desktop)]
+fn fallback_title_for(url: &str) -> String {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|u| {
+            u.host_str()
+                .map(|h| h.trim_start_matches("www.").to_string())
+        })
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| "New Tab".to_string())
+}
+
+/// Resolves the sidebar `Loading...` state: clears `is_loading` and replaces
+/// the placeholder title with the document title (or the URL host fallback)
+/// once a page reports `PageLoadEvent::Finished` or a `DocumentTitleChanged`
+/// event arrives. Emits `parikaram://tabs-updated` only when the snapshot
+/// actually changed, so the React tab strip refreshes immediately.
+#[cfg(desktop)]
+fn settle_tab_load_state(app: &AppHandle, tab_id: &str, title: Option<&str>) {
+    use tauri::Emitter;
+
+    let Some(state) = app.try_state::<BrowserState>() else {
+        return;
+    };
+    let changed = {
+        let Ok(mut inner) = state.0.lock() else {
+            return;
+        };
+        let Some(tab) = inner.tabs.iter_mut().find(|t| t.id == tab_id) else {
+            return;
+        };
+        let mut changed = false;
+        if let Some(title) = title.map(str::trim).filter(|t| !t.is_empty()) {
+            if tab.title != title {
+                tab.title = title.to_string();
+                changed = true;
+            }
+        }
+        if tab.is_loading {
+            tab.is_loading = false;
+            changed = true;
+            // A page that never reports a title (or whose title event lags
+            // behind `Finished`) must not keep the placeholder forever.
+            if tab.title == "Loading..." {
+                tab.title = fallback_title_for(&tab.url);
+            }
+        }
+        changed
+    };
+    if !changed {
+        return;
+    }
+    if let Some(store) = app.try_state::<crate::store::StoreState>() {
+        persist_workspace(&store, &state).ok();
+    }
+    let snap = state.snapshot();
+    let _ = app.emit("parikaram://tabs-updated", &snap);
+}
+
 // ── Background tab sleeping ─────────────────────────────────────
 
 /// A tab that has not held a pane for this long is hibernated.
@@ -1217,6 +1279,44 @@ const SHORTS_SPACEBAR_INIT_SCRIPT: &str = r##"
   );
 })();"##;
 
+/// Escapes Google account-switcher auth flows out of hidden cross-origin
+/// iframes. The One-Bar widget on `mail.google.com` / `drive.google.com`
+/// (served from `ogs.google.com`) renders the "Sign in" / "Add another
+/// account" targets (`accounts.google.com/AddSession`, `AccountChooser`,
+/// `ServiceLogin`, …) inside hidden iframes: no `NewWindowRequested` ever
+/// fires for them, so the sign-in UI is invisible and multi-account login
+/// silently fails. This script re-requests such auth URLs via `window.open`
+/// from inside the iframe, so Parikaram's new-window router opens them as
+/// foreground tabs sharing the profile cookie jar (`window.opener` and the
+/// Google session cookies stay intact).
+const AUTH_IFRAME_ESCAPE_INIT_SCRIPT: &str = r##"
+(() => {
+  if (window.__parikaramAuthEscape) return;
+  window.__parikaramAuthEscape = true;
+  // Only embedded frames matter; top-level pages are already visible.
+  if (window === window.top) return;
+  let href = "";
+  try {
+    href = window.location.href;
+  } catch (_) {
+    return;
+  }
+  // Only Google multi-account auth/session URLs are escaped.
+  if (!/^https:\/\/accounts\.google\.com\//i.test(href)) return;
+  if (!/\/(AddSession|AccountChooser|ServiceLogin|InteractiveLogin|SignOutOptions|Logout|o\/oauth2\/|signin\/v2)/i.test(href)) return;
+  // One-shot per frame session: a reload of the iframe after the escape
+  // must not re-open the flow.
+  try {
+    if (window.sessionStorage.getItem("__parikaramAuthEscaped")) return;
+    window.sessionStorage.setItem("__parikaramAuthEscaped", "1");
+  } catch (_) {}
+  // Cross-origin window.open is permitted; WebView2 routes it to
+  // NewWindowRequested, which Parikaram turns into a foreground tab.
+  try {
+    window.open(href, "_blank");
+  } catch (_) {}
+})();"##;
+
 /// Enables WebView2's native swipe navigation (`ICoreWebView2Settings6` on
 /// current Windows 11 runtimes) so the OS-level three-/four-finger and
 /// two-finger edge gestures navigate natively. Older runtimes simply keep
@@ -1442,7 +1542,29 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
                     .initialization_script(SWIPE_NAV_INIT_SCRIPT)
                     // Spacebar play/pause for the active YouTube Short.
                     .initialization_script(SHORTS_SPACEBAR_INIT_SCRIPT)
+                    // Google account-switcher auth iframes escape into
+                    // foreground tabs instead of rendering invisibly.
+                    .initialization_script(AUTH_IFRAME_ESCAPE_INIT_SCRIPT)
                     .on_navigation(track_tab_navigation(app.clone(), aid.clone()))
+                    // Clear the sidebar `Loading...` placeholder once the
+                    // page reports load completion, and keep the tab title
+                    // live via document-title events.
+                    .on_page_load({
+                        let handle = app.clone();
+                        let tab = aid.clone();
+                        move |_webview, payload| {
+                            if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
+                                settle_tab_load_state(&handle, &tab, None);
+                            }
+                        }
+                    })
+                    .on_document_title_changed({
+                        let handle = app.clone();
+                        let tab = aid.clone();
+                        move |_webview, title| {
+                            settle_tab_load_state(&handle, &tab, Some(title.as_str()));
+                        }
+                    })
                     // Permissions are answered here, never by a native prompt.
                     .on_permission_request({
                         let handle = app.clone();
@@ -1544,7 +1666,27 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
                     .initialization_script(SWIPE_NAV_INIT_SCRIPT)
                     // Spacebar play/pause for the active YouTube Short.
                     .initialization_script(SHORTS_SPACEBAR_INIT_SCRIPT)
+                    // Google account-switcher auth iframes escape into
+                    // foreground tabs instead of rendering invisibly.
+                    .initialization_script(AUTH_IFRAME_ESCAPE_INIT_SCRIPT)
                     .on_navigation(track_tab_navigation(app.clone(), sid.clone()))
+                    // Same load-state settlement as the primary pane.
+                    .on_page_load({
+                        let handle = app.clone();
+                        let tab = sid.clone();
+                        move |_webview, payload| {
+                            if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
+                                settle_tab_load_state(&handle, &tab, None);
+                            }
+                        }
+                    })
+                    .on_document_title_changed({
+                        let handle = app.clone();
+                        let tab = sid.clone();
+                        move |_webview, title| {
+                            settle_tab_load_state(&handle, &tab, Some(title.as_str()));
+                        }
+                    })
                     .on_permission_request({
                         let handle = app.clone();
                         let tab = sid.clone();
@@ -2615,6 +2757,35 @@ mod tests {
             let t = inner.tabs.iter().find(|t| &t.id == old).unwrap();
             assert!(!t.is_active);
         }
+    }
+
+    #[test]
+    fn test_auth_iframe_escape_script_guards() {
+        // The escape script must only run inside embedded frames, only match
+        // accounts.google.com multi-account auth paths, and re-request the
+        // URL via window.open so the new-window router promotes it to a
+        // foreground tab.
+        assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("window === window.top"));
+        assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("accounts\\.google\\.com"));
+        assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("AddSession"));
+        assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("AccountChooser"));
+        assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("window.open(href"));
+        // One-shot guard prevents reload loops.
+        assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("__parikaramAuthEscaped"));
+    }
+
+    #[cfg(desktop)]
+    #[test]
+    fn test_fallback_title_for_strips_www_and_handles_garbage() {
+        assert_eq!(
+            fallback_title_for("https://mail.google.com/mail/u/0/"),
+            "mail.google.com"
+        );
+        assert_eq!(
+            fallback_title_for("https://www.youtube.com/"),
+            "youtube.com"
+        );
+        assert_eq!(fallback_title_for("not a url"), "New Tab");
     }
 
     #[test]
