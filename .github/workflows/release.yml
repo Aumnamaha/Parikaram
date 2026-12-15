@@ -55,6 +55,10 @@ jobs:
             libsecret-1-dev
       - run: npm ci
       - name: Sync version from tag
+        # ${VAR#v} is bash parameter expansion; on windows-latest the default
+        # PowerShell shell would expand it to an empty string, so force bash
+        # (pre-installed on all three runner images) for this step.
+        shell: bash
         run: node scripts/sync-version.mjs "${GITHUB_REF_NAME#v}"
       - uses: tauri-apps/tauri-action@v0
         env:

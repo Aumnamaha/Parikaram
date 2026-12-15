@@ -67,7 +67,9 @@ if (explicit === "--check") {
     process.exit(0);
 }
 
-const version = explicit ?? pkg.version;
+// CI tags may arrive raw (e.g. `v0.3.5`) when the runner shell cannot strip
+// the prefix itself; normalize an optional leading `v` before validating.
+const version = (explicit ?? pkg.version ?? "").trim().replace(/^v/i, "");
 
 if (!version || !semver.test(version)) {
     console.error(`Invalid semver version: ${version ?? "(missing)"}`);
