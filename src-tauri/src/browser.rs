@@ -104,6 +104,15 @@ pub fn is_start_url(url: &str) -> bool {
     url.trim().eq_ignore_ascii_case(START_URL)
 }
 
+/// Only real web URLs become tabs. `about:blank`, `javascript:` and `data:`
+/// popups would render a blank or hostile page inside a tab, so the new-window
+/// router, the context-menu command and the injected click script all gate on
+/// this predicate before opening a tab.
+pub fn is_openable_tab_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed.starts_with("http://") || trimmed.starts_with("https://")
+}
+
 // ── Profile storage isolation ───────────────────────────────────
 
 /// Root folder holding one WebView storage tree per profile.
@@ -459,6 +468,234 @@ fn unique_download_path(directory: &std::path::Path, file_name: &str) -> std::pa
     directory.join(format!("{stem}-{}", crate::store::chrono_utc_ms()))
 }
 
+// ── "Open link in new tab" routing ──────────────────────────────
+
+/// Capture-phase click router injected into every child webview. Middle-click
+/// and Ctrl/Cmd+Click on a link are re-routed through `window.open`, which the
+/// platform webview reports back as a new-window request that `on_new_window`
+/// turns into a Parikaram tab. This keeps the behaviour identical on WebView2
+/// and WKWebView and stops either backend from spawning an unmanaged popup.
+#[cfg(desktop)]
+const NEW_TAB_CLICK_SCRIPT: &str = r#"
+(() => {
+  if (window.__parikaramNewTabRouter) return;
+  window.__parikaramNewTabRouter = true;
+  const anchorFrom = (event) => {
+    const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
+    for (const node of path) {
+      if (node && typeof node.closest === 'function') {
+        const anchor = node.closest('a[href]');
+        if (anchor) return anchor;
+      }
+    }
+    return null;
+  };
+  const routable = (href) =>
+    !!href && (href.startsWith('http://') || href.startsWith('https://'));
+  const route = (event) => {
+    const middleClick = event.type === 'auxclick' && event.button === 1;
+    const modifierClick =
+      event.type === 'click' && event.button === 0 && (event.ctrlKey || event.metaKey);
+    if (!middleClick && !modifierClick) return;
+    const anchor = anchorFrom(event);
+    if (!anchor) return;
+    if (!routable(anchor.href)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    window.open(anchor.href, '_blank');
+  };
+  window.addEventListener('auxclick', route, true);
+  window.addEventListener('click', route, true);
+})();
+"#;
+
+/// Opens `url` as a new tab in the active Space — the same state transition the
+/// `create_tab` command performs — then pushes the refreshed snapshot to the
+/// renderer. Called from the new-window router, the WebView2 context menu and
+/// the injected click script, none of which run inside Tauri's command layer,
+/// so every piece of state is fetched from the app handle instead of injected.
+#[cfg(desktop)]
+pub fn open_url_in_new_tab_from_webview(app: &AppHandle, url: String) {
+    use tauri::Emitter;
+
+    if !is_openable_tab_url(&url) {
+        return;
+    }
+    let Some(state) = app.try_state::<BrowserState>() else {
+        eprintln!("[new-tab] browser state unavailable; dropped popup {url}");
+        return;
+    };
+
+    // Same Shields gate the `create_tab` command applies to typed URLs.
+    let mut target_url = url;
+    if let Some(adblock) = app.try_state::<crate::adblock::AdblockState>() {
+        if let Ok(mut engine) = adblock.0.lock() {
+            if engine.check_url(&target_url, &target_url, "document", None) {
+                target_url = "https://example.com".to_string();
+            }
+        }
+    }
+
+    let tab_id = uuid::Uuid::new_v4().to_string();
+    {
+        let Ok(mut inner) = state.0.lock() else {
+            eprintln!("[new-tab] browser state poisoned; dropped popup");
+            return;
+        };
+        for t in &mut inner.tabs {
+            if t.is_active {
+                t.is_active = false;
+            }
+        }
+        let space_id = inner.active_space_id.clone();
+        inner.tabs.push(TabInfo {
+            id: tab_id.clone(),
+            space_id,
+            title: "New Tab".to_string(),
+            url: target_url,
+            pinned: false,
+            is_active: true,
+            is_loading: false,
+            last_active_at: crate::store::chrono_utc_ms(),
+            is_sleeping: false,
+        });
+        inner.active_tab_id = Some(tab_id);
+    }
+
+    if let Some(store) = app.try_state::<crate::store::StoreState>() {
+        persist_workspace(&store, &state).ok();
+    }
+    let snap = state.snapshot();
+    sync_native_webviews(app, &snap);
+    // The React shell listens for this event to refresh its tab bar at once.
+    let _ = app.emit("parikaram://tabs-updated", &snap);
+}
+
+/// Adds an "Open link in new tab" command to the WebView2 context menu and
+/// removes the default "Open link in new window" entry, so right-clicking a
+/// link opens it as a Parikaram tab instead of an unmanaged popup window. The
+/// default menu stays otherwise intact (copy, save, inspect, …).
+#[cfg(windows)]
+fn install_context_menu(app: &AppHandle, webview: &tauri::Webview) {
+    use webview2_com::{
+        ContextMenuRequestedEventHandler, CustomItemSelectedEventHandler,
+        Microsoft::Web::WebView2::Win32::*,
+    };
+    use windows::core::{w, Interface, PWSTR};
+
+    // The COM handler must be `'static`, so the closure owns an AppHandle
+    // clone instead of borrowing the caller's reference.
+    let app = app.clone();
+    let _ =
+        webview.with_webview(move |platform| {
+            let controller = platform.controller();
+            let environment = platform.environment();
+            // SAFETY: `with_webview` runs on the UI thread that created these COM
+            // objects, which is the only thread allowed to touch them.
+            unsafe {
+                let Ok(core) = controller.CoreWebView2() else {
+                    return;
+                };
+
+                let handler = ContextMenuRequestedEventHandler::create(Box::new(
+                move |_sender: Option<ICoreWebView2>,
+                      args: Option<ICoreWebView2ContextMenuRequestedEventArgs>| {
+                    let Some(args) = args else {
+                        return Ok(());
+                    };
+                    let target = args.ContextMenuTarget()?;
+                    let mut has_link = windows::core::BOOL::default();
+                    target.HasLinkUri(&mut has_link)?;
+                    if !has_link.as_bool() {
+                        return Ok(());
+                    }
+                    let mut raw = PWSTR::null();
+                    target.LinkUri(&mut raw)?;
+                    let Ok(url) = raw.to_string() else {
+                        return Ok(());
+                    };
+                    if !is_openable_tab_url(&url) {
+                        return Ok(());
+                    }
+
+                    let Ok(items) = args.MenuItems() else {
+                        return Ok(());
+                    };
+
+                    // Drop the default "Open link in new window" entry: picking
+                    // it would spawn a popup window instead of a tab.
+                    let mut count = 0u32;
+                    if items.Count(&mut count).is_ok() {
+                        let mut index = count;
+                        while index > 0 {
+                            index -= 1;
+                            let Ok(item) = items.GetValueAtIndex(index) else {
+                                continue;
+                            };
+                            let mut label = PWSTR::null();
+                            if item.Label(&mut label).is_ok() {
+                                if let Ok(text) = label.to_string() {
+                                    if text.to_lowercase().contains("new window") {
+                                        let _ = items.RemoveValueAtIndex(index);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Prepend the replacement command item. Older runtimes
+                    // without Environment9 simply keep the default menu; the
+                    // new-window router still converts that popup into a tab.
+                    let Ok(env9) = environment.cast::<ICoreWebView2Environment9>() else {
+                        return Ok(());
+                    };
+                    let item = env9.CreateContextMenuItem(
+                        w!("Open link in new tab"),
+                        None::<&windows::Win32::System::Com::IStream>,
+                        COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND,
+                    )?;
+                    let selected_app = app.clone();
+                    let selected_url = url.clone();
+                    let select_handler = CustomItemSelectedEventHandler::create(Box::new(
+                        move |_item: Option<ICoreWebView2ContextMenuItem>,
+                              _user: Option<windows::core::IUnknown>| {
+                            open_url_in_new_tab_from_webview(&selected_app, selected_url.clone());
+                            Ok(())
+                        },
+                    ));
+                    let mut token = 0i64;
+                    if item.add_CustomItemSelected(&select_handler, &mut token).is_err() {
+                        eprintln!("[context-menu] failed to bind the new-tab command");
+                    }
+                    if let Err(error) = items.InsertValueAtIndex(0, &item) {
+                        eprintln!("[context-menu] failed to insert the new-tab command: {error}");
+                    }
+                    Ok(())
+                },
+            ));
+
+                // The event lives on the versioned _11 interface; runtimes that
+                // predate it simply keep the stock context menu.
+                let mut token = 0i64;
+                match core.cast::<ICoreWebView2_11>() {
+                    Ok(core11) => {
+                        if let Err(error) = core11.add_ContextMenuRequested(&handler, &mut token) {
+                            eprintln!("[context-menu] failed to attach: {error}");
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("[context-menu] runtime lacks ICoreWebView2_11: {error}")
+                    }
+                }
+            }
+        });
+}
+
+/// WKWebView and WebKitGTK have no context-menu interception hook; their links
+/// already route through `on_new_window` and the injected click script.
+#[cfg(not(windows))]
+fn install_context_menu(_app: &AppHandle, _webview: &tauri::Webview) {}
+
 #[cfg(desktop)]
 pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
     use tauri::webview::WebviewBuilder;
@@ -567,6 +804,7 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
                     .background_throttling(
                         tauri::utils::config::BackgroundThrottlingPolicy::Throttle,
                     )
+                    .initialization_script(NEW_TAB_CLICK_SCRIPT)
                     .on_navigation(track_tab_navigation(app.clone(), aid.clone()))
                     // Permissions are answered here, never by a native prompt.
                     .on_permission_request({
@@ -578,6 +816,17 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
                     })
                     .on_download(|webview, event| {
                         handle_download_event(webview.app_handle(), event)
+                    })
+                    // Popups (target="_blank", window.open, Ctrl/middle click)
+                    // become Parikaram tabs instead of unmanaged windows.
+                    .on_new_window({
+                        let handle = app.clone();
+                        move |url: tauri::Url, _features: tauri::webview::NewWindowFeatures| {
+                            if is_openable_tab_url(url.as_str()) {
+                                open_url_in_new_tab_from_webview(&handle, url.to_string());
+                            }
+                            tauri::webview::NewWindowResponse::Deny
+                        }
                     });
                 if let Some(directory) = profile_dir.as_ref() {
                     builder = builder.data_directory(directory.clone());
@@ -591,6 +840,7 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
                         eprintln!("[sync] add_child OK for {}", label);
                         // Filter requests natively, before any page script runs.
                         crate::request_guard::install(app, &webview, aid);
+                        install_context_menu(app, &webview);
                     }
                     Err(e) => eprintln!("Failed to add primary child webview {}: {}", label, e),
                 }
@@ -632,6 +882,7 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
                     .background_throttling(
                         tauri::utils::config::BackgroundThrottlingPolicy::Throttle,
                     )
+                    .initialization_script(NEW_TAB_CLICK_SCRIPT)
                     .on_navigation(track_tab_navigation(app.clone(), sid.clone()))
                     .on_permission_request({
                         let handle = app.clone();
@@ -642,6 +893,17 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
                     })
                     .on_download(|webview, event| {
                         handle_download_event(webview.app_handle(), event)
+                    })
+                    // Popups (target="_blank", window.open, Ctrl/middle click)
+                    // become Parikaram tabs instead of unmanaged windows.
+                    .on_new_window({
+                        let handle = app.clone();
+                        move |url: tauri::Url, _features: tauri::webview::NewWindowFeatures| {
+                            if is_openable_tab_url(url.as_str()) {
+                                open_url_in_new_tab_from_webview(&handle, url.to_string());
+                            }
+                            tauri::webview::NewWindowResponse::Deny
+                        }
                     });
                     // The split pane is isolated exactly like the primary one.
                     if let Some(directory) = profile_dir.as_ref() {
@@ -652,7 +914,10 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
                         LogicalPosition::new(rr.x, rr.y),
                         LogicalSize::new(rr.width, rr.height),
                     ) {
-                        Ok(webview) => crate::request_guard::install(app, &webview, sid),
+                        Ok(webview) => {
+                            crate::request_guard::install(app, &webview, sid);
+                            install_context_menu(app, &webview);
+                        }
                         Err(e) => {
                             eprintln!("Failed to add split child webview tab-{}: {}", sid, e)
                         }
@@ -1508,5 +1773,21 @@ mod tests {
         let index = inner.tabs.iter().position(|t| t.id == id).unwrap();
         inner.tabs[index].pinned = true;
         assert!(inner.tabs[index].pinned);
+    }
+
+    #[test]
+    fn test_openable_tab_url_routing() {
+        // Real web pages become tabs.
+        assert!(is_openable_tab_url(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        ));
+        assert!(is_openable_tab_url("http://localhost:3000"));
+        // Popups that would render blank or hostile content never do.
+        assert!(!is_openable_tab_url("javascript:void(0)"));
+        assert!(!is_openable_tab_url("about:blank"));
+        assert!(!is_openable_tab_url(""));
+        assert!(!is_openable_tab_url(
+            "data:text/html,<script>alert(1)</script>"
+        ));
     }
 }

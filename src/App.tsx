@@ -200,6 +200,23 @@ function App() {
     };
   }, [fetchDownloads, refreshDownloads]);
 
+  // Rust opens tabs itself when a link is middle-clicked, Ctrl/Cmd-clicked,
+  // target="_blank"-ed or chosen from the "Open link in new tab" context menu;
+  // this event tells the tab bar to refresh immediately, no manual reload.
+  useEffect(() => {
+    if (!HAS_TAURI) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void listen("parikaram://tabs-updated", () => void refreshTabs()).then((off) => {
+      if (disposed) off();
+      else unlisten = off;
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [refreshTabs]);
+
   // Idle sweeper (Phase 2). The Rust side owns the ten-minute threshold; the
   // renderer only decides *when* to sweep, so hibernation pauses while the
   // window is unfocused or minimised.
