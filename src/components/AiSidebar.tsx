@@ -3,13 +3,16 @@ import { invoke } from "@tauri-apps/api/core";
 import { ShortcutBadge } from "./ShortcutBadge";
 import type { BrowserSnapshot } from "../types/browser";
 import type { AiProviderInfo, UiChatMessage, QuickAction } from "../types/ai";
-import { Sparkles, X, Send, Key, Trash2, Copy, ChevronDown, ChevronUp, Bot, Settings } from "lucide-react";
+import { Sparkles, X, Send, Key, Trash2, Copy, ChevronDown, ChevronUp, Bot, Settings, Cpu } from "lucide-react";
 import type { DragRegionStyle } from "../types/style";
 import { listenAiStream } from "../lib/ai-stream";
+import { HAS_TAURI } from "../lib/tauri";
 
 interface AiSidebarProps {
   snap: BrowserSnapshot | null;
   onClose: () => void;
+  /** Tab-list refresh hook so "Sign up with Google" can open a new Parikaram tab. */
+  onRefresh?: () => void;
 }
 
 /** Message/stream ids are generated outside the component so render stays pure. */
@@ -25,6 +28,14 @@ const QUICK_ACTIONS: QuickAction[] = [
   { label: "Pros & Cons", prompt: "Compare the pros and cons discussed on this page." },
   { label: "Explain Concepts", prompt: "Explain the technical concepts on this page in simple terms." },
 ];
+
+/** Gemini tab configuration & localStorage persistence keys. */
+const GEMINI_MODELS = ["gemini-2.5-flash", "gemini-2.5-pro"];
+const GEMINI_API_KEY_URL = "https://aistudio.google.com/apikey";
+const PANEL_TAB_KEY = "parikaram.neural.panel";
+const GEMINI_MODEL_KEY = "parikaram.neural.gemini.model";
+const GEMINI_PROFILE_KEY = "parikaram.neural.gemini.profile";
+const GEMINI_LOCAL_KEY_KEY = "parikaram.neural.gemini.key";
 
 /**
  * Mirror of the Rust `normalize_openai_base_url`: trim whitespace and trailing
@@ -91,7 +102,7 @@ function renderMarkdown(text: string): React.ReactNode[] {
   return elements;
 }
 
-export function AiSidebar({ snap, onClose }: AiSidebarProps) {
+export function AiSidebar({ snap, onClose, onRefresh }: AiSidebarProps) {
   const [providers, setProviders] = useState<AiProviderInfo[]>([]);
   const [selectedProviderId, setSelectedProviderId] = useState("lmstudio");
   const [models, setModels] = useState<string[]>([]);
@@ -107,6 +118,33 @@ export function AiSidebar({ snap, onClose }: AiSidebarProps) {
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const streamUnlistenRef = useRef<(() => void) | null>(null);
+
+  // Neural panel tab: local OpenAI-compatible provider vs Gemini cloud.
+  const [panelTab, setPanelTab] = useState<"local" | "gemini">(() =>
+    localStorage.getItem(PANEL_TAB_KEY) === "gemini" ? "gemini" : "local",
+  );
+  const [geminiModel, setGeminiModel] = useState<string>(
+    () => localStorage.getItem(GEMINI_MODEL_KEY) || "gemini-2.5-flash",
+  );
+  const [geminiProfile, setGeminiProfile] = useState<string | null>(() =>
+    localStorage.getItem(GEMINI_PROFILE_KEY),
+  );
+  const [showGeminiAuthForm, setShowGeminiAuthForm] = useState(false);
+  const [geminiEmailInput, setGeminiEmailInput] = useState("");
+  const [geminiKeyInput, setGeminiKeyInput] = useState("");
+  // Outside Tauri (plain Vite design review) the OS keychain is unavailable,
+  // so the Gemini key falls back to localStorage purely for UI state.
+  const [geminiLocalFallback, setGeminiLocalFallback] = useState(
+    () => !HAS_TAURI && !!localStorage.getItem(GEMINI_LOCAL_KEY_KEY),
+  );
+
+  // Persist the selected tab and Gemini model across sessions.
+  useEffect(() => {
+    localStorage.setItem(PANEL_TAB_KEY, panelTab);
+  }, [panelTab]);
+  useEffect(() => {
+    localStorage.setItem(GEMINI_MODEL_KEY, geminiModel);
+  }, [geminiModel]);
 
   // Load providers on mount.
   useEffect(() => {
@@ -182,6 +220,13 @@ export function AiSidebar({ snap, onClose }: AiSidebarProps) {
   const currentProvider = providers.find((p) => p.id === selectedProviderId) || providers[0];
   const activeTab = snap?.active_tab_id ? snap.tabs.find((t) => t.id === snap.active_tab_id) : null;
 
+  // Gemini sign-in state lives in the OS keychain (has_key); profile metadata
+  // is persisted separately in localStorage.
+  const geminiProvider = providers.find((p) => p.id === "gemini");
+  const geminiSignedIn = (geminiProvider?.has_key ?? false) || geminiLocalFallback;
+  const effectiveProviderId = panelTab === "gemini" ? "gemini" : selectedProviderId;
+  const effectiveModel = panelTab === "gemini" ? geminiModel : selectedModel;
+
   const getPageContext = (): string | null => {
     if (!attachContext || !activeTab) return null;
     return `Page: ${activeTab.title}\nURL: ${activeTab.url}`;
@@ -208,7 +253,7 @@ export function AiSidebar({ snap, onClose }: AiSidebarProps) {
         role: "assistant",
         content: "",
         streaming: true,
-        model: selectedModel,
+        model: effectiveModel,
       },
     ]);
     setIsStreaming(true);
@@ -249,8 +294,8 @@ export function AiSidebar({ snap, onClose }: AiSidebarProps) {
       await invoke("stream_ai_chat", {
         req: {
           request_id: requestId,
-          provider_id: selectedProviderId,
-          model: selectedModel,
+          provider_id: effectiveProviderId,
+          model: effectiveModel,
           base_url_override: normalizeBaseUrl(baseUrlOverride) || null,
           messages: [...history, { role: "user", content: text }],
           page_context: getPageContext(),
@@ -302,6 +347,56 @@ export function AiSidebar({ snap, onClose }: AiSidebarProps) {
     if (updated.length) setProviders(updated as AiProviderInfo[]);
   };
 
+  const refreshProviders = async () => {
+    const updated = await invoke<AiProviderInfo[]>("list_ai_providers").catch(() => [] as AiProviderInfo[]);
+    if (updated.length) setProviders(updated as AiProviderInfo[]);
+  };
+
+  // "Sign up with Google": open Google AI Studio in a new Parikaram tab and
+  // reveal the inline sign-in form so the key can be pasted in-panel.
+  const handleGoogleSignUp = () => {
+    if (HAS_TAURI) {
+      invoke("create_tab", { url: GEMINI_API_KEY_URL, pinned: false })
+        .then(() => onRefresh?.())
+        .catch(console.error);
+    }
+    setShowGeminiAuthForm(true);
+  };
+
+  const handleGeminiSignIn = async () => {
+    const key = geminiKeyInput.trim();
+    if (!key) return;
+    let stored = false;
+    if (HAS_TAURI) {
+      stored = await invoke("set_provider_api_key", { providerId: "gemini", apiKey: key })
+        .then(() => true)
+        .catch(() => false);
+    }
+    if (!stored) {
+      localStorage.setItem(GEMINI_LOCAL_KEY_KEY, key);
+      setGeminiLocalFallback(true);
+    }
+    const profile = geminiEmailInput.trim() || "Google Account";
+    setGeminiProfile(profile);
+    localStorage.setItem(GEMINI_PROFILE_KEY, profile);
+    setGeminiKeyInput("");
+    setGeminiEmailInput("");
+    setShowGeminiAuthForm(false);
+    await refreshProviders();
+  };
+
+  const handleGeminiSignOut = async () => {
+    if (HAS_TAURI) {
+      await invoke("delete_provider_api_key", { providerId: "gemini" }).catch(console.error);
+    }
+    localStorage.removeItem(GEMINI_LOCAL_KEY_KEY);
+    localStorage.removeItem(GEMINI_PROFILE_KEY);
+    setGeminiProfile(null);
+    setGeminiLocalFallback(false);
+    setShowGeminiAuthForm(false);
+    await refreshProviders();
+  };
+
   // Enter sends, Shift+Enter inserts a newline.
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === "Enter" && !e.shiftKey) {
@@ -340,7 +435,48 @@ export function AiSidebar({ snap, onClose }: AiSidebarProps) {
         </div>
       </div>
 
-      {/* Provider & model */}
+      {/* Provider tab switcher: local OpenAI-compatible models vs Gemini */}
+      <div className="border-b border-[var(--stroke-soft)] px-3.5 py-2">
+        <div
+          role="tablist"
+          aria-label="Neural provider"
+          className="grid grid-cols-2 gap-1 rounded-[10px] border border-[#262837] bg-[#13141c] p-1"
+        >
+          <button
+            role="tab"
+            aria-selected={panelTab === "local"}
+            onClick={() => setPanelTab("local")}
+            className={`flex items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-[11px] font-medium transition-colors ${
+              panelTab === "local"
+                ? "border border-[#5b63d3]/50 bg-[#222536] text-white shadow-sm"
+                : "border border-transparent text-slate-400 hover:text-slate-200"
+            }`}
+          >
+            <Cpu size={12} aria-hidden="true" />
+            Local Model
+          </button>
+          <button
+            role="tab"
+            aria-selected={panelTab === "gemini"}
+            onClick={() => setPanelTab("gemini")}
+            className={`flex items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-[11px] font-medium transition-colors ${
+              panelTab === "gemini"
+                ? "border border-[#5b63d3]/50 bg-[#222536] text-white shadow-sm"
+                : "border border-transparent text-slate-400 hover:text-slate-200"
+            }`}
+          >
+            <Sparkles size={12} aria-hidden="true" />
+            Gemini
+            {!geminiSignedIn && (
+              <span className="rounded-full border border-[#5b63d3]/30 bg-[#5b63d3]/20 px-1.5 py-0.5 text-[10px] leading-none text-[#a5abff]">
+                Sign up
+              </span>
+            )}
+          </button>
+        </div>
+      </div>
+
+      {panelTab === "local" && (
       <div className="space-y-2 border-b border-[var(--stroke-soft)] px-3.5 py-2.5">
         <div className="flex items-center gap-2">
           <label htmlFor="ai-provider" className="w-14 shrink-0 text-[10px] uppercase tracking-widest text-[var(--text-muted)]">
@@ -443,6 +579,93 @@ export function AiSidebar({ snap, onClose }: AiSidebarProps) {
           </div>
         )}
       </div>
+      )}
+
+      {panelTab === "gemini" && (
+        <div className="space-y-2 border-b border-[var(--stroke-soft)] px-3.5 py-2.5">
+          {geminiSignedIn ? (
+            <>
+              <div className="flex items-center gap-2 rounded-lg border border-[#262837] bg-[#181a24] px-2.5 py-1.5">
+                <Key size={11} className="text-emerald-500" aria-hidden="true" />
+                <span className="min-w-0 flex-1 truncate text-[10.5px] text-[var(--text-secondary)]">
+                  {geminiProfile ?? "Google Account"}
+                </span>
+                <button
+                  onClick={handleGeminiSignOut}
+                  className="text-[10px] text-rose-400 transition-colors hover:text-rose-300"
+                >
+                  Sign out
+                </button>
+              </div>
+              <div className="flex items-center gap-2">
+                <label
+                  htmlFor="ai-gemini-model"
+                  className="w-14 shrink-0 text-[10px] uppercase tracking-widest text-[var(--text-muted)]"
+                >
+                  Model
+                </label>
+                <select
+                  id="ai-gemini-model"
+                  value={geminiModel}
+                  onChange={(e) => setGeminiModel(e.target.value)}
+                  className="field mono flex-1 cursor-pointer py-1 text-[11px]"
+                >
+                  {GEMINI_MODELS.map((m) => (
+                    <option key={m} value={m}>
+                      {m}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </>
+          ) : (
+            <div className="space-y-2 rounded-xl border border-[#262837] bg-[#181a24] p-3.5">
+              <p className="text-[11px] leading-relaxed text-[var(--text-secondary)]">
+                Sign in to run Parikaram Neural on Gemini cloud models.
+              </p>
+              <button
+                onClick={handleGoogleSignUp}
+                className="w-full rounded-lg bg-[#5b63d3] px-2 py-1.5 text-[11px] font-medium text-white transition-colors hover:bg-[#6971e0]"
+              >
+                Sign up with Google
+              </button>
+              {showGeminiAuthForm && (
+                <div className="animate-fade space-y-1.5 pt-1">
+                  <label htmlFor="ai-gemini-email" className="text-[10px] text-[var(--text-muted)]">
+                    Email (optional)
+                  </label>
+                  <input
+                    id="ai-gemini-email"
+                    type="text"
+                    value={geminiEmailInput}
+                    onChange={(e) => setGeminiEmailInput(e.target.value)}
+                    placeholder="you@example.com"
+                    className="field mono text-[11px]"
+                  />
+                  <label htmlFor="ai-gemini-key" className="text-[10px] text-[var(--text-muted)]">
+                    Gemini API key
+                  </label>
+                  <input
+                    id="ai-gemini-key"
+                    type="password"
+                    value={geminiKeyInput}
+                    onChange={(e) => setGeminiKeyInput(e.target.value)}
+                    placeholder="AIza…"
+                    className="field mono text-[11px]"
+                  />
+                  <button
+                    onClick={handleGeminiSignIn}
+                    disabled={!geminiKeyInput.trim()}
+                    className="btn-accent mt-1 w-full !text-[11px]"
+                  >
+                    Save & Sign in
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Page context pill */}
       <div className="border-b border-[var(--stroke-soft)] px-3.5 py-2">
@@ -578,7 +801,9 @@ export function AiSidebar({ snap, onClose }: AiSidebarProps) {
           )}
         </div>
         <p className="mono px-1 text-[9px] text-[var(--text-muted)]">
-          {currentProvider?.name ?? "Provider"} · {selectedModel || "default"} · local streaming
+          {panelTab === "gemini"
+            ? `Gemini · ${geminiModel} · cloud streaming`
+            : `${currentProvider?.name ?? "Provider"} · ${selectedModel || "default"} · local streaming`}
         </p>
       </div>
     </div>

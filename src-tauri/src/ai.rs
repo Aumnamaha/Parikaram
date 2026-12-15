@@ -129,7 +129,7 @@ impl Default for AiInner {
                     kind: "openai".into(),
                     requires_key: true,
                     has_key: false,
-                    default_model: "gemini-2.0-flash".into(),
+                    default_model: "gemini-2.5-flash".into(),
                 },
                 AiProviderInfo {
                     id: "openrouter".into(),
@@ -254,6 +254,31 @@ pub fn normalize_openai_base_url(raw: &str) -> String {
     }
 }
 
+/// Built-in fallback model lists used when a provider's `/models` endpoint is
+/// unreachable or answers with a non-success status. Gemini targets the 2.5
+/// generation (`gemini-2.5-flash` / `gemini-2.5-pro`) used by the Neural
+/// panel's Gemini tab.
+pub fn provider_fallback_models(provider_id: &str) -> Vec<String> {
+    match provider_id {
+        "openai" => vec![
+            "gpt-4o".into(),
+            "gpt-4o-mini".into(),
+            "gpt-3.5-turbo".into(),
+        ],
+        "anthropic" => vec![
+            "claude-sonnet-4-20250514".into(),
+            "claude-opus-4-20250514".into(),
+            "claude-haiku-3-5-20250514".into(),
+        ],
+        "gemini" => vec!["gemini-2.5-flash".into(), "gemini-2.5-pro".into()],
+        "openrouter" => vec![
+            "anthropic/claude-sonnet-4-20250514".into(),
+            "openai/gpt-4o".into(),
+        ],
+        _ => Vec::new(),
+    }
+}
+
 /// Build a system prompt that includes active-tab page context.
 pub fn build_system_prompt_with_context(
     page_title: Option<&str>,
@@ -287,7 +312,12 @@ impl AiInner {
         }
         if let Ok(entry) = keyring::Entry::new("app.parikaram.ai", provider_id) {
             if let Ok(key) = entry.get_password() {
-                return Some(key);
+                // `delete_api_key` clears entries by writing an empty password,
+                // so an empty value must read back as "no key stored" — this is
+                // what makes Gemini sign-out flip `has_key` back to false.
+                if !key.is_empty() {
+                    return Some(key);
+                }
             }
         }
         None
@@ -423,24 +453,7 @@ pub async fn list_provider_models(
     let resp = builder.send().await.map_err(|e| e.to_string())?;
 
     if !resp.status().is_success() {
-        return Ok(match provider_id.as_str() {
-            "openai" => vec![
-                "gpt-4o".into(),
-                "gpt-4o-mini".into(),
-                "gpt-3.5-turbo".into(),
-            ],
-            "anthropic" => vec![
-                "claude-sonnet-4-20250514".into(),
-                "claude-opus-4-20250514".into(),
-                "claude-haiku-3-5-20250514".into(),
-            ],
-            "gemini" => vec!["gemini-2.0-flash".into(), "gemini-2.0-pro".into()],
-            "openrouter" => vec![
-                "anthropic/claude-sonnet-4-20250514".into(),
-                "openai/gpt-4o".into(),
-            ],
-            _ => Vec::new(),
-        });
+        return Ok(provider_fallback_models(&provider_id));
     }
 
     let body: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
@@ -841,5 +854,45 @@ mod tests {
         );
 
         assert!(!inner.cancellation_flags.contains_key("nonexistent"));
+    }
+
+    #[test]
+    fn test_gemini_provider_defaults_to_2_5_models() {
+        let inner = AiInner::default();
+        let gemini = inner
+            .providers
+            .iter()
+            .find(|p| p.id == "gemini")
+            .expect("gemini provider must exist");
+        assert_eq!(gemini.default_model, "gemini-2.5-flash");
+        assert_eq!(
+            provider_fallback_models("gemini"),
+            vec!["gemini-2.5-flash".to_string(), "gemini-2.5-pro".to_string()],
+            "Gemini fallback models must target the 2.5 generation"
+        );
+        // Unknown providers fall back to an empty list.
+        assert!(provider_fallback_models("nonexistent").is_empty());
+    }
+
+    #[test]
+    fn test_gemini_sign_out_clears_stored_key() {
+        let mut inner = AiInner {
+            use_memory_keyring: true,
+            ..Default::default()
+        };
+        let gemini = inner
+            .find_provider("gemini")
+            .expect("gemini provider")
+            .clone();
+        inner.set_api_key("gemini", "AIza-test-key-123").unwrap();
+        assert!(
+            inner.refresh_provider_info(&gemini).has_key,
+            "has_key should be true after saving a Gemini key"
+        );
+        inner.delete_api_key("gemini").unwrap();
+        assert!(
+            !inner.refresh_provider_info(&gemini).has_key,
+            "sign-out must clear the stored Gemini key so has_key flips to false"
+        );
     }
 }

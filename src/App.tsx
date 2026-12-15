@@ -718,7 +718,9 @@ function App() {
                     />
                   )}
 
-                  {aiSidebarOpen && <AiSidebar snap={snap} onClose={() => setAiSidebarOpen(false)} />}
+                  {aiSidebarOpen && (
+                    <AiSidebar snap={snap} onClose={() => setAiSidebarOpen(false)} onRefresh={refreshTabs} />
+                  )}
                 </>
               )}
             </div>
