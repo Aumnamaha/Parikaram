@@ -64,7 +64,19 @@ function App() {
   const [snap, setSnap] = useState<BrowserSnapshot>(makeDefaultSnapshot);
   const [, setAppInfo] = useState<AppInfo | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  // Left workspace rail expansion (Ctrl+B / rail header button): the
+  // preference persists across sessions; the WebView2 bounds follow the
+  // 56px <-> 205px width change via ViewportHost's ResizeObserver.
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(
+    () => localStorage.getItem("parikaram.sidebar.collapsed") === "1",
+  );
+  useEffect(() => {
+    try {
+      localStorage.setItem("parikaram.sidebar.collapsed", sidebarCollapsed ? "1" : "0");
+    } catch {
+      /* localStorage unavailable — keep in-memory state */
+    }
+  }, [sidebarCollapsed]);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [aiSidebarOpen, setAiSidebarOpen] = useState(false);
   const [workMode, setWorkMode] = useState(false);
