@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
@@ -17,7 +17,7 @@ import {
   Download,
 } from "lucide-react";
 import type { BrowserSnapshot } from "../types/browser";
-import type { ShieldStatus, BlockedEvent, DownloadRecord } from "../types/store";
+import type { ShieldStatus, DownloadRecord } from "../types/store";
 import { DownloadsPopover } from "./DownloadsPopover";
 import type { DragRegionStyle } from "../types/style";
 import { getHost } from "../lib/url";
@@ -43,10 +43,24 @@ interface TopBarProps {
   downloadsOpen?: boolean;
   onDownloadsPopoverToggle?: (open: boolean) => void;
   onDownloadsRefresh?: () => void;
+  extensionsOpen?: boolean;
+  onExtensionsPopoverToggle?: (open: boolean) => void;
 }
 
 const drag: DragRegionStyle = { WebkitAppRegion: "drag" };
 const noDrag: DragRegionStyle = { WebkitAppRegion: "no-drag" };
+
+/**
+ * Uniform right-side toolbar button: 32px square (or pill for the Shields
+ * counter), rounded-lg, subtle hover, and a crisp `border-white/10` active
+ * state so every action reads as one coherent control group.
+ */
+const toolbarBtn = (active = false) =>
+  `flex h-8 items-center justify-center rounded-lg border transition-colors duration-150 ${
+    active
+      ? "border-white/10 bg-white/[0.08] text-[var(--text-primary)]"
+      : "border-transparent text-[var(--text-secondary)] hover:bg-white/[0.06] hover:text-[var(--text-primary)]"
+  }`;
 
 const TRAFFIC_LIGHTS: { action: "minimize" | "maximize" | "close"; label: string; color: string }[] = [
   { action: "minimize", label: "Minimize window", color: "#f7c860" },
@@ -71,13 +85,18 @@ export function TopBar({
   downloadsOpen = false,
   onDownloadsPopoverToggle,
   onDownloadsRefresh,
+  extensionsOpen = false,
+  onExtensionsPopoverToggle,
 }: TopBarProps) {
   const [omniboxDraft, setOmniboxDraft] = useState<string | null>(null);
-  const [extensionsOpen, setExtensionsOpen] = useState(false);
   const [aboutOpen, setAboutOpen] = useState(false);
   const omniboxRef = useRef<HTMLInputElement>(null);
-  const extensionsRef = useRef<HTMLDivElement>(null);
-  const downloadsRef = useRef<HTMLDivElement>(null);
+  const shieldBtnRef = useRef<HTMLButtonElement>(null);
+  const shieldPanelRef = useRef<HTMLDivElement>(null);
+  const extensionsBtnRef = useRef<HTMLButtonElement>(null);
+  const extensionsPanelRef = useRef<HTMLDivElement>(null);
+  const downloadsBtnRef = useRef<HTMLButtonElement>(null);
+  const downloadsPanelRef = useRef<HTMLSpanElement>(null);
   const activeDownloads = downloads.filter((download) => download.status === "in_progress").length;
 
   const activeTab = snap?.tabs.find((t) => t.id === snap?.active_tab_id) ?? null;
@@ -106,6 +125,7 @@ export function TopBar({
   const domainShieldEnabled = shieldStatus?.active_domain_enabled ?? true;
   const totalBlocked = shieldStatus?.total_blocked ?? 0;
   const showShield = shieldEnabled && domainShieldEnabled;
+  const blockedDomains = shieldStatus?.blocked_by_domain ?? [];
 
   const applyShieldStatus = (status: ShieldStatus) => {
     onShieldStatusChange(status);
@@ -151,29 +171,58 @@ export function TopBar({
     }
   };
 
-  // Extensions popover closes on an outside click, like the shield popover.
-  useEffect(() => {
-    if (!extensionsOpen) return;
-    const handler = (e: MouseEvent) => {
-      if (extensionsRef.current && !extensionsRef.current.contains(e.target as Node)) {
-        setExtensionsOpen(false);
-      }
-    };
-    document.addEventListener("mousedown", handler);
-    return () => document.removeEventListener("mousedown", handler);
-  }, [extensionsOpen]);
+  // ── Popover viewport anchoring & outside-click dismissal ─────────────
+  // Every TopBar popover is rendered `position: fixed` below its trigger,
+  // clamped so it can never extend above the window top (y < 0) or off the
+  // right edge: the header, stats and footer stay 100% visible.
+  const anyPopoverOpen = shieldOpen || downloadsOpen || extensionsOpen;
 
-  // The downloads popover mirrors the shield popover: one anchor, outside click closes.
-  useEffect(() => {
-    if (!downloadsOpen) return;
-    const handler = (e: MouseEvent) => {
-      if (downloadsRef.current && !downloadsRef.current.contains(e.target as Node)) {
-        onDownloadsPopoverToggle?.(false);
-      }
+  const closeAllPopovers = useCallback(() => {
+    onShieldPopoverToggle(false);
+    onDownloadsPopoverToggle?.(false);
+    onExtensionsPopoverToggle?.(false);
+  }, [onShieldPopoverToggle, onDownloadsPopoverToggle, onExtensionsPopoverToggle]);
+
+  const anchorFor = (el: HTMLElement | null): { top: number; right: number } => {
+    if (!el) return { top: 48, right: 12 };
+    const rect = el.getBoundingClientRect();
+    return {
+      top: Math.max(rect.bottom + 8, 48),
+      right: Math.max(window.innerWidth - rect.right, 12),
     };
-    document.addEventListener("mousedown", handler);
-    return () => document.removeEventListener("mousedown", handler);
-  }, [downloadsOpen, onDownloadsPopoverToggle]);
+  };
+
+  const panelStyle = (anchor: { top: number; right: number }): React.CSSProperties => ({
+    position: "fixed",
+    top: anchor.top,
+    right: anchor.right,
+    maxHeight: "calc(100vh - 64px)",
+    overflowY: "auto",
+    zIndex: 50,
+  });
+
+  useEffect(() => {
+    if (!anyPopoverOpen) return;
+    // Capture-phase pointerdown: any click in empty TopBar/Sidebar space or
+    // on the transparent backdrop closes every open popover immediately.
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node;
+      const insidePanel = [shieldPanelRef, extensionsPanelRef, downloadsPanelRef].some(
+        (ref) => ref.current?.contains(target),
+      );
+      if (!insidePanel) closeAllPopovers();
+    };
+    // The webpage area is a native child webview sitting above the React
+    // shell; clicking it blurs the shell window, so blur also dismisses the
+    // popover instead of leaving it stuck open until Esc.
+    const onBlur = () => closeAllPopovers();
+    document.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("blur", onBlur);
+    };
+  }, [anyPopoverOpen, closeAllPopovers]);
 
   const hasActiveTab = !!snap && !!snap.active_tab_id;
   const isReady = hasActiveTab && activeTab !== null;
@@ -280,112 +329,154 @@ export function TopBar({
         </div>
       </form>
 
-      {/* ── Right: shield, split, copilot, extensions ── */}
-      <div className="flex shrink-0 items-center gap-0.5" style={noDrag}>
-        <div className="relative">
-          <button
-            onClick={() => onShieldPopoverToggle(!shieldOpen)}
-            aria-expanded={shieldOpen}
-            aria-haspopup="dialog"
-            aria-label={showShield ? `Shields up, ${totalBlocked} blocked` : "Shields paused"}
-            title={showShield ? `Shields up · ${totalBlocked} blocked` : "Shields paused"}
-            className={`icon-btn gap-1 px-2 text-[10.5px] font-medium ${
-              showShield ? "text-emerald-500" : "text-rose-400"
-            }`}
-          >
-            {showShield ? <ShieldCheck size={14} /> : <ShieldOff size={14} />}
-            <span className="mono tabular-nums">{totalBlocked > 99 ? "99+" : totalBlocked}</span>
-          </button>
+      {/* ── Right: shields, split, downloads, copilot, extensions, canvas ── */}
+      <div className="flex shrink-0 items-center gap-1.5" style={noDrag}>
+        {/* Transparent full-screen backdrop: while any popover is open, every
+            click outside a panel (empty TopBar/Sidebar space included) lands
+            here and dismisses the popover instantly. */}
+        {anyPopoverOpen && (
+          <div
+            aria-hidden="true"
+            className="fixed inset-0 z-40"
+            onPointerDown={closeAllPopovers}
+          />
+        )}
 
-          {shieldOpen && (
-            <div
-              role="dialog"
-              aria-label="Shields"
-              className="glass animate-rise edge-light absolute right-0 top-full z-50 mt-2 w-80 overflow-hidden bg-[var(--glass-strong)]"
-            >
-              <div className="flex items-center justify-between border-b border-[var(--stroke-soft)] px-3.5 py-2.5">
-                <div className="flex items-center gap-2">
-                  <ShieldCheck size={13} className="text-emerald-500" />
-                  <span className="text-[12px] font-medium">Parikaram Shields</span>
-                </div>
+        <button
+          ref={shieldBtnRef}
+          onClick={() => onShieldPopoverToggle(!shieldOpen)}
+          aria-expanded={shieldOpen}
+          aria-haspopup="dialog"
+          aria-label={showShield ? `Shields up, ${totalBlocked} blocked` : "Shields paused"}
+          title={showShield ? `Shields up · ${totalBlocked} blocked` : "Shields paused"}
+          className={`${toolbarBtn(shieldOpen)} gap-1 px-2 text-[10.5px] font-medium ${
+            showShield ? "text-emerald-500" : "text-rose-400"
+          }`}
+        >
+          {showShield ? <ShieldCheck size={14} /> : <ShieldOff size={14} />}
+          <span className="mono tabular-nums">{totalBlocked > 99 ? "99+" : totalBlocked}</span>
+        </button>
+
+        {shieldOpen && (
+          <div
+            ref={shieldPanelRef}
+            role="dialog"
+            aria-label="Shields"
+            style={panelStyle(anchorFor(shieldBtnRef.current))}
+            className="glass animate-rise edge-light w-80 bg-[var(--glass-strong)]"
+          >
+            <div className="flex items-center justify-between border-b border-[var(--stroke-soft)] px-3.5 py-2.5">
+              <div className="flex items-center gap-2">
+                <ShieldCheck size={13} className="text-emerald-500" />
+                <span className="text-[12px] font-medium">Parikaram Shields</span>
+              </div>
+              <button
+                onClick={handleGlobalToggle}
+                title={shieldEnabled ? "Shields are active — click to pause globally" : "Shields are paused — click to activate"}
+                className={`mono rounded-full px-2 py-[3px] text-[9.5px] font-medium ${
+                  shieldEnabled ? "bg-emerald-500/15 text-emerald-500" : "bg-rose-500/15 text-rose-400"
+                }`}
+              >
+                {shieldEnabled ? "Active" : "Paused"}
+              </button>
+            </div>
+
+            <div className="space-y-3 p-3.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="mono min-w-0 truncate text-[10.5px] text-[var(--text-muted)]">
+                  {activeDomain || "(no domain)"}
+                </span>
                 <button
-                  onClick={handleGlobalToggle}
-                  className={`mono rounded-full px-2 py-[3px] text-[9.5px] font-medium ${
-                    shieldEnabled ? "bg-emerald-500/15 text-emerald-500" : "bg-rose-500/15 text-rose-400"
+                  onClick={handleDomainToggle}
+                  disabled={!activeDomain}
+                  title={
+                    domainShieldEnabled
+                      ? `Pause Shields for ${activeDomain}`
+                      : `Resume Shields for ${activeDomain}`
+                  }
+                  className={`shrink-0 rounded-full px-2 py-[3px] text-[9.5px] disabled:opacity-40 ${
+                    domainShieldEnabled ? "bg-emerald-500/15 text-emerald-500" : "bg-amber-500/15 text-amber-500"
                   }`}
                 >
-                  {shieldEnabled ? "ON" : "OFF"}
+                  {activeDomain
+                    ? domainShieldEnabled
+                      ? `Shields UP for ${activeDomain}`
+                      : `Shields DOWN for ${activeDomain}`
+                    : "No site"}
                 </button>
               </div>
 
-              <div className="max-h-80 space-y-3 overflow-y-auto p-3.5">
-                <div className="flex items-center justify-between">
-                  <span className="mono max-w-44 truncate text-[10.5px] text-[var(--text-muted)]">
-                    {activeDomain || "(no domain)"}
-                  </span>
-                  <button
-                    onClick={handleDomainToggle}
-                    className={`rounded-full px-2 py-[3px] text-[9.5px] ${
-                      domainShieldEnabled ? "bg-emerald-500/15 text-emerald-500" : "bg-amber-500/15 text-amber-500"
-                    }`}
-                  >
-                    {domainShieldEnabled ? "Shields ON" : "PAUSED"}
-                  </button>
+              <div className="grid grid-cols-3 gap-1.5">
+                <div className="glass-soft px-2 py-2" title="Requests blocked on this site">
+                  <div className="mono text-[15px] text-[var(--text-primary)]">{shieldStatus?.active_tab_blocked ?? 0}</div>
+                  <div className="text-[9px] uppercase tracking-widest text-[var(--text-muted)]">Site blocked</div>
                 </div>
-
-                <div className="grid grid-cols-2 gap-1.5">
-                  <div className="glass-soft px-2.5 py-2">
-                    <div className="mono text-[15px] text-[var(--text-primary)]">{totalBlocked}</div>
-                    <div className="text-[9.5px] uppercase tracking-widest text-[var(--text-muted)]">Blocked</div>
-                  </div>
-                  <div className="glass-soft px-2.5 py-2">
-                    <div className="mono text-[15px] text-[var(--text-primary)]">{shieldStatus?.custom_rules_count ?? 0}</div>
-                    <div className="text-[9.5px] uppercase tracking-widest text-[var(--text-muted)]">Rules</div>
-                  </div>
+                <div className="glass-soft px-2 py-2" title="Total requests blocked across all sites">
+                  <div className="mono text-[15px] text-[var(--text-primary)]">{totalBlocked}</div>
+                  <div className="text-[9px] uppercase tracking-widest text-[var(--text-muted)]">Total blocked</div>
                 </div>
+                <div className="glass-soft px-2 py-2" title="Custom filter rules you added">
+                  <div className="mono text-[15px] text-[var(--text-primary)]">{shieldStatus?.custom_rules_count ?? 0}</div>
+                  <div className="text-[9px] uppercase tracking-widest text-[var(--text-muted)]">Filter rules</div>
+                </div>
+              </div>
 
-                {(shieldStatus?.recent_blocked?.length ?? 0) > 0 && (
-                  <div className="space-y-1">
-                    <div className="flex items-center justify-between text-[9.5px] uppercase tracking-widest text-[var(--text-muted)]">
-                      <span>Recently blocked</span>
-                      <button onClick={handleResetStats} className="text-rose-400 normal-case tracking-normal hover:text-rose-300">
-                        Reset
-                      </button>
+              {blockedDomains.length > 0 && (
+                <div className="space-y-1">
+                  <div className="text-[9.5px] uppercase tracking-widest text-[var(--text-muted)]">
+                    Blocked domains
+                  </div>
+                  {blockedDomains.slice(0, 6).map((entry) => (
+                    <div
+                      key={entry.domain}
+                      title={entry.last_url}
+                      className="flex items-center justify-between gap-2 rounded-md bg-[var(--glass-quiet)] px-2 py-1"
+                    >
+                      <span className="mono min-w-0 truncate text-[10px] text-[var(--text-secondary)]">
+                        {entry.domain}
+                      </span>
+                      <span className="mono shrink-0 rounded-full bg-[var(--glass-hover)] px-1.5 py-[1px] text-[9px] text-[var(--text-muted)]">
+                        {entry.count}\u00d7
+                      </span>
                     </div>
-                    {(shieldStatus?.recent_blocked ?? []).slice(-4).reverse().map((evt: BlockedEvent, i: number) => (
-                      <div key={i} className="mono truncate rounded-md bg-[var(--glass-quiet)] px-2 py-1 text-[10px] text-[var(--text-secondary)]" title={evt.url}>
-                        {evt.domain}
-                      </div>
-                    ))}
-                  </div>
-                )}
+                  ))}
+                </div>
+              )}
 
-                <button onClick={handleAddCustomRule} className="btn-soft w-full" disabled={!activeDomain}>
-                  Block {activeDomain || "this domain"}
-                </button>
-              </div>
+              <button onClick={handleAddCustomRule} className="btn-soft w-full" disabled={!activeDomain}>
+                Block {activeDomain || "this domain"}
+              </button>
+
+              <button
+                onClick={handleResetStats}
+                title="Clear the blocked-requests log and counters"
+                className="w-full rounded-lg border border-transparent px-2 py-1.5 text-[10.5px] text-rose-400 transition-colors hover:bg-rose-500/10 hover:text-rose-300"
+              >
+                Clear Log
+              </button>
             </div>
-          )}
-        </div>
+          </div>
+        )}
 
         <button
           onClick={onToggleSplit}
           aria-label="Toggle split view"
           aria-pressed={!!snap?.split_tab_id}
           title={`Toggle split view (${formatShortcut(["Shift", "Mod", "\\"])})`}
-          className="icon-btn"
+          className={`${toolbarBtn(!!snap?.split_tab_id)} w-8`}
         >
           <SplitSquareHorizontal size={14} />
         </button>
 
-        <div className="relative" ref={downloadsRef}>
+        <span ref={downloadsPanelRef}>
           <button
+            ref={downloadsBtnRef}
             onClick={() => onDownloadsPopoverToggle?.(!downloadsOpen)}
             aria-expanded={downloadsOpen}
             aria-haspopup="dialog"
             aria-label={activeDownloads > 0 ? `Downloads, ${activeDownloads} active` : "Downloads"}
             title={activeDownloads > 0 ? `Downloads · ${activeDownloads} active` : "Downloads"}
-            className={`icon-btn ${activeDownloads > 0 ? "text-[var(--accent)]" : ""}`}
+            className={`${toolbarBtn(downloadsOpen)} w-8 ${activeDownloads > 0 ? "text-[var(--accent)]" : ""}`}
           >
             <Download
               size={14}
@@ -395,82 +486,87 @@ export function TopBar({
           </button>
 
           {downloadsOpen && (
-            <DownloadsPopover downloads={downloads} onRefresh={() => onDownloadsRefresh?.()} />
+            <DownloadsPopover
+              downloads={downloads}
+              onRefresh={() => onDownloadsRefresh?.()}
+              anchorStyle={panelStyle(anchorFor(downloadsBtnRef.current))}
+            />
           )}
-        </div>
+        </span>
 
         {onToggleAiSidebar && (
           <button
             onClick={onToggleAiSidebar}
-            aria-label="Toggle neural copilot"
+            aria-label="Toggle AI assistant"
             aria-pressed={aiOpen}
-            title={`Neural copilot (${formatShortcut(["Mod", "E"])})`}
-            className="icon-btn"
+            title={`AI assistant (${formatShortcut(["Mod", "E"])})`}
+            className={`${toolbarBtn(!!aiOpen)} w-8`}
           >
             <Sparkles size={14} />
           </button>
         )}
 
-        <div className="relative" ref={extensionsRef}>
-          <button
-            onClick={() => setExtensionsOpen((p) => !p)}
-            aria-expanded={extensionsOpen}
-            aria-haspopup="dialog"
+        <button
+          ref={extensionsBtnRef}
+          onClick={() => onExtensionsPopoverToggle?.(!extensionsOpen)}
+          aria-expanded={extensionsOpen}
+          aria-haspopup="dialog"
+          aria-label="Extensions"
+          title="Extensions"
+          className={`${toolbarBtn(extensionsOpen)} w-8`}
+        >
+          <Puzzle size={14} />
+        </button>
+
+        {extensionsOpen && (
+          <div
+            ref={extensionsPanelRef}
+            role="dialog"
             aria-label="Extensions"
-            title="Extensions"
-            className="icon-btn"
+            style={panelStyle(anchorFor(extensionsBtnRef.current))}
+            className="glass animate-rise w-64 bg-[var(--glass-strong)] p-3.5"
           >
-            <Puzzle size={14} />
-          </button>
-
-          {extensionsOpen && (
-            <div
-              role="dialog"
-              aria-label="Extensions"
-              className="glass animate-rise absolute right-0 top-full z-50 mt-2 w-64 bg-[var(--glass-strong)] p-3.5"
-            >
-              <div className="flex items-center justify-between">
-                <span className="text-[12px] font-medium">Extensions</span>
-                <span className="mono rounded-full bg-[var(--glass-quiet)] px-2 py-[2px] text-[9.5px] text-[var(--text-muted)]">
-                  0 installed
-                </span>
-              </div>
-              <p className="mt-2 text-[11px] leading-relaxed text-[var(--text-secondary)]">
-                Third-party extensions aren’t supported yet. Parikaram ships with built-in
-                Shields and the Neural copilot instead.
-              </p>
-              <button
-                onClick={() => {
-                  setExtensionsOpen(false);
-                  onShieldPopoverToggle(true);
-                }}
-                className="btn-soft mt-2.5 w-full"
-              >
-                <ShieldCheck size={12} /> Manage shields
-              </button>
+            <div className="flex items-center justify-between">
+              <span className="text-[12px] font-medium">Extensions</span>
+              <span className="mono rounded-full bg-[var(--glass-quiet)] px-2 py-[2px] text-[9.5px] text-[var(--text-muted)]">
+                0 installed
+              </span>
             </div>
-          )}
-        </div>
+            <p className="mt-2 text-[11px] leading-relaxed text-[var(--text-secondary)]">
+              Third-party extensions aren’t supported yet. Parikaram ships with built-in
+              Shields and the Neural copilot instead.
+            </p>
+            <button
+              onClick={() => {
+                onExtensionsPopoverToggle?.(false);
+                onShieldPopoverToggle(true);
+              }}
+              className="btn-soft mt-2.5 w-full"
+            >
+              <ShieldCheck size={12} /> Manage shields
+            </button>
+          </div>
+        )}
 
-        <span aria-hidden="true" className="mx-1 h-4 w-px bg-[var(--stroke)]" />
+        <span aria-hidden="true" className="mx-0.5 h-4 w-px bg-[var(--stroke)]" />
 
         {onToggleWorkMode && (
-          <div className="flex items-center gap-0.5">
+          <div className="flex items-center gap-1.5">
             <button
               onClick={() => workMode && onToggleWorkMode()}
               aria-label="Browser mode"
               aria-pressed={!workMode}
               title="Browser mode"
-              className="icon-btn"
+              className={`${toolbarBtn(!workMode)} w-8`}
             >
               <Layers size={13} />
             </button>
             <button
               onClick={() => !workMode && onToggleWorkMode()}
-              aria-label="Spatial work canvas"
+              aria-label="Work canvas"
               aria-pressed={workMode}
-              title={`Spatial work canvas (${formatShortcut(["Shift", "Mod", "W"])})`}
-              className="icon-btn"
+              title={`Work canvas (${formatShortcut(["Shift", "Mod", "W"])})`}
+              className={`${toolbarBtn(workMode)} w-8`}
             >
               <Grid3X3 size={13} />
             </button>
@@ -478,17 +574,17 @@ export function TopBar({
         )}
 
         {snap?.split_tab_id && isReady && (
-          <span className="mono ml-1 rounded-full bg-[var(--glass-quiet)] px-2 py-[3px] text-[9px] uppercase tracking-widest text-[var(--text-muted)]">
+          <span className="mono ml-0.5 rounded-full bg-[var(--glass-quiet)] px-2 py-[3px] text-[9px] uppercase tracking-widest text-[var(--text-muted)]">
             Split
           </span>
         )}
         {workMode && (
-          <span className="mono ml-1 rounded-full px-2 py-[3px] text-[9px] uppercase tracking-widest" style={{ background: "var(--accent-soft)", color: "var(--accent)" }}>
+          <span className="mono ml-0.5 rounded-full px-2 py-[3px] text-[9px] uppercase tracking-widest" style={{ background: "var(--accent-soft)", color: "var(--accent)" }}>
             Canvas
           </span>
         )}
 
-        <span aria-hidden="true" className="mx-1 h-4 w-px bg-[var(--stroke)]" />
+        <span aria-hidden="true" className="mx-0.5 h-4 w-px bg-[var(--stroke)]" />
 
         <div className="group flex items-center gap-1.5 pl-1 pr-1">
           {TRAFFIC_LIGHTS.map((light) => (

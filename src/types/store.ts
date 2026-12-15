@@ -52,6 +52,13 @@ export interface BlockedEvent {
   timestamp: number;
 }
 
+/** Deduplicated per-domain block counts (src-tauri BlockedDomainCount). */
+export interface BlockedDomainCount {
+  domain: string;
+  count: number;
+  last_url: string;
+}
+
 export interface ShieldStatus {
   enabled: boolean;
   active_domain: string;
@@ -61,6 +68,8 @@ export interface ShieldStatus {
   disabled_domains: string[];
   custom_rules_count: number;
   recent_blocked: BlockedEvent[];
+  /** Deduplicated per-domain hit counts, highest first (optional for older backends). */
+  blocked_by_domain?: BlockedDomainCount[];
 }
 
 /** Download manager (src-tauri/src/store.rs DownloadRecord) */

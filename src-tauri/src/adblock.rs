@@ -16,8 +16,23 @@ pub const DEFAULT_FILTER_RULES: &[&str] = &[
     "||googletagmanager.com^",
     "||googleadservices.com^",
     "||adservice.google.com^",
+    "||googletagservices.com^",
+    "||pagead2.googlesyndication.com^",
+    "||static.doubleclick.net^",
+    "||ad.doubleclick.net^",
     "/pagead/",
     "/adserving/",
+    // --- YouTube ads & ad telemetry (Brave-compatible high-precision rules) ---
+    "||youtube.com/pagead/",
+    "||youtube.com/api/stats/ads",
+    "||youtube.com/ptracking",
+    "||youtube.com/get_midroll_",
+    "||s.youtube.com/api/stats/qoe?*adformat=",
+    // Normal YouTube playback must never be blocked: allow-list exceptions
+    // checked before every block rule.
+    "@@||youtube.com/watch^",
+    "@@||youtube.com/youtubei/v1/player^",
+    "@@||googlevideo.com/videoplayback^",
     // --- Facebook Tracking ---
     "||connect.facebook.net^",
     "||facebook.com/tr^",
@@ -81,6 +96,73 @@ pub const DEFAULT_FILTER_RULES: &[&str] = &[
 /// popover can refresh its counter without polling.
 pub const SHIELD_BLOCKED_EVENT: &str = "shield:blocked";
 
+/// Brave-style cosmetic & player-ad neutralizer, injected into every child
+/// webview as an initialization script. It hides known YouTube/web ad
+/// containers and, on YouTube only, neutralizes in-player pre-roll/mid-roll
+/// ads (mute + fast-forward to the segment end + immediate skip clicks)
+/// without ever touching a regular, non-ad video.
+pub const ADBLOCK_COSMETIC_SCRIPT: &str = r#"(() => {
+  if (window.__parikaramAdblockCosmetic) return;
+  window.__parikaramAdblockCosmetic = true;
+  const HIDE_SELECTORS = [
+    'ytd-ad-slot-renderer',
+    'ytd-promoted-sparkles-web-renderer',
+    'ytd-display-ad-renderer',
+    '#masthead-ad',
+    'ytd-banner-promo-renderer',
+    '.ytp-ad-overlay-container',
+    '.ytp-ad-text-overlay',
+    'ytd-rich-item-renderer:has(ytd-ad-slot-renderer)',
+    'ins.adsbygoogle',
+  ];
+  const injectStyles = () => {
+    try {
+      const style = document.createElement('style');
+      style.setAttribute('data-parikaram-shields', '1');
+      style.textContent = HIDE_SELECTORS.map(
+        (s) => s + '{display:none!important;height:0!important;overflow:hidden!important}'
+      ).join('\n');
+      (document.head || document.documentElement).appendChild(style);
+    } catch (e) {}
+  };
+  const isYouTube = () => /(^|\.)youtube\.com$/.test(location.hostname);
+  // Player guard: only ever acts while the player carries the `.ad-showing`
+  // class YouTube itself sets during an ad, so regular videos are untouched.
+  const guardPlayer = () => {
+    try {
+      if (!isYouTube()) return;
+      document.querySelectorAll('.html5-video-player.ad-showing video').forEach((video) => {
+        video.muted = true;
+        if (isFinite(video.duration) && video.duration > 0) {
+          video.currentTime = Math.max(video.duration - 0.2, 0);
+        }
+      });
+      document
+        .querySelectorAll('.ytp-ad-skip-button, .ytp-ad-skip-button-modern, .ytp-skip-ad-button')
+        .forEach((btn) => {
+          try { btn.click(); } catch (e) {}
+        });
+    } catch (e) {}
+  };
+  const start = () => {
+    injectStyles();
+    // Lightweight MutationObserver keeps the hide-rules in place if page
+    // scripts strip them, and re-checks the player on DOM churn.
+    try {
+      new MutationObserver(() => {
+        if (!document.querySelector('style[data-parikaram-shields]')) injectStyles();
+        guardPlayer();
+      }).observe(document.documentElement || document, { childList: true, subtree: true });
+    } catch (e) {}
+    setInterval(guardPlayer, 500);
+  };
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', start);
+  } else {
+    start();
+  }
+})();"#;
+
 /// Tracks a single blocked request event.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BlockedEvent {
@@ -88,6 +170,16 @@ pub struct BlockedEvent {
     pub domain: String,
     pub tab_id: Option<String>,
     pub timestamp: u64,
+}
+
+/// Per-domain block aggregation: one entry per blocked host with the total
+/// hit count and the most recently blocked URL, so the Shields popover can
+/// show a deduplicated `domain ×N` list instead of repeated identical lines.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BlockedDomainCount {
+    pub domain: String,
+    pub count: u64,
+    pub last_url: String,
 }
 
 /// Current shield status exposed to the frontend.
@@ -101,6 +193,8 @@ pub struct ShieldStatus {
     pub disabled_domains: Vec<String>,
     pub custom_rules_count: usize,
     pub recent_blocked: Vec<BlockedEvent>,
+    /// Deduplicated per-domain hit counts, highest first.
+    pub blocked_by_domain: Vec<BlockedDomainCount>,
 }
 
 /// Internal mutable state of the ad blocker engine.
@@ -109,10 +203,14 @@ pub struct AdblockInner {
     pub disabled_domains: HashSet<String>,
     pub total_blocked: u64,
     blocked_by_tab: HashMap<String, u64>,
+    /// domain -> (hit count, most recently blocked URL).
+    blocked_by_domain: HashMap<String, (u64, String)>,
     recent_blocked: Vec<BlockedEvent>,
     custom_rules: Vec<String>,
     /// Compiled regex patterns from filter rules.
     block_patterns: Vec<FilterPattern>,
+    /// Compiled `@@` allow-list exceptions, checked before block patterns.
+    allow_patterns: Vec<FilterPattern>,
 }
 
 /// A single compiled filter pattern (from EasyList syntax).
@@ -128,6 +226,8 @@ struct FilterPattern {
 enum PatternKind {
     /// `||domain.com^` — host-based blocking
     HostExact(String),
+    /// `||domain.com/path` — host plus path prefix (wildcards allowed)
+    HostPath(String),
     /// `/path/pattern` — substring URL matching (generic)
     GenericUrl(String),
     /// `*.domain/*` — wildcard pattern
@@ -141,9 +241,11 @@ impl AdblockInner {
             disabled_domains: HashSet::new(),
             total_blocked: 0,
             blocked_by_tab: HashMap::new(),
+            blocked_by_domain: HashMap::new(),
             recent_blocked: Vec::with_capacity(50),
             custom_rules: Vec::new(),
             block_patterns: Vec::new(),
+            allow_patterns: Vec::new(),
         };
         inner.compile_rules(DEFAULT_FILTER_RULES);
         inner
@@ -152,10 +254,20 @@ impl AdblockInner {
     fn compile_rules(&mut self, rules: &[&str]) {
         // Clear existing patterns before recompiling
         self.block_patterns.clear();
+        self.allow_patterns.clear();
         for rule in rules {
             let trimmed = rule.trim();
             if trimmed.is_empty() || trimmed.starts_with("!") || trimmed.starts_with("[") {
                 continue; // skip comments and headers
+            }
+
+            // `@@` marks an allow-list exception (EasyList syntax): matching
+            // URLs are never blocked, regardless of any block rule.
+            if let Some(rest) = trimmed.strip_prefix("@@") {
+                if let Some(p) = Self::parse_rule(rest.trim()) {
+                    self.allow_patterns.push(p);
+                }
+                continue;
             }
 
             let pattern = match Self::parse_rule(trimmed) {
@@ -166,27 +278,45 @@ impl AdblockInner {
         }
     }
 
+    /// Converts EasyList `*` wildcards into regex `.*` segments.
+    fn wildcard_to_regex(pattern: &str) -> String {
+        pattern
+            .split('*')
+            .map(regex::escape)
+            .collect::<Vec<_>>()
+            .join(".*")
+    }
+
     fn parse_rule(rule: &str) -> Option<FilterPattern> {
-        if rule.starts_with("||") && rule.ends_with('^') {
-            // Host-based: ||domain.com^
-            let domain = &rule[2..rule.len() - 1];
-            let escaped = regex::escape(domain);
-            let re_str = format!(r"(?:^|://|\.){}(?:\.|$|[/:?#&])", escaped);
-            if let Ok(r) = regex::Regex::new(&re_str) {
-                return Some(FilterPattern {
-                    kind: PatternKind::HostExact(domain.to_string()),
-                    regex: r,
-                });
-            }
-        } else if let Some(domain) = rule.strip_prefix("||") {
-            // Host-based without ^: ||domain.com
-            let escaped = regex::escape(domain);
-            let re_str = format!(r"(?:^|://|\.){}(?:\.|$|[/:?#&])", escaped);
-            if let Ok(r) = regex::Regex::new(&re_str) {
-                return Some(FilterPattern {
-                    kind: PatternKind::HostExact(domain.to_string()),
-                    regex: r,
-                });
+        if let Some(body) = rule.strip_prefix("||") {
+            // Host-based rule. Strip the optional trailing `^` separator, then
+            // either match the bare host (`||domain^`) or the host plus a
+            // path prefix with optional wildcards (`||domain/path*...`).
+            let body = body.strip_suffix('^').unwrap_or(body);
+            if let Some(slash) = body.find('/') {
+                let host = &body[..slash];
+                let path = &body[slash..];
+                if !host.is_empty() && !path.is_empty() {
+                    let host_re = regex::escape(host);
+                    let path_re = Self::wildcard_to_regex(path);
+                    let re_str = format!(r"(?:^|://|\.){}{}", host_re, path_re);
+                    if let Ok(r) = regex::Regex::new(&re_str) {
+                        return Some(FilterPattern {
+                            kind: PatternKind::HostPath(format!("{host}{path}")),
+                            regex: r,
+                        });
+                    }
+                }
+            } else if !body.is_empty() {
+                // Host-based: ||domain.com^ or ||domain.com
+                let escaped = regex::escape(body);
+                let re_str = format!(r"(?:^|://|\.){}(?:\.|$|[/:?#&])", escaped);
+                if let Ok(r) = regex::Regex::new(&re_str) {
+                    return Some(FilterPattern {
+                        kind: PatternKind::HostExact(body.to_string()),
+                        regex: r,
+                    });
+                }
             }
         } else if let Some(rest) = rule.strip_prefix("*.") {
             // Wildcard pattern: *.domain/*
@@ -245,6 +375,14 @@ impl AdblockInner {
             return false;
         }
 
+        // Allow-list exceptions (`@@`) win over every block rule, so normal
+        // video playback URLs are never blocked by an over-broad pattern.
+        for pattern in &self.allow_patterns {
+            if pattern.regex.is_match(url) {
+                return false;
+            }
+        }
+
         // Check each compiled pattern
         for pattern in &self.block_patterns {
             if pattern.regex.is_match(url) {
@@ -268,6 +406,14 @@ impl AdblockInner {
         self.total_blocked += 1;
         if let Some(tid) = tab_id {
             *self.blocked_by_tab.entry(tid.to_string()).or_insert(0) += 1;
+        }
+        {
+            let entry = self
+                .blocked_by_domain
+                .entry(domain.clone())
+                .or_insert((0, String::new()));
+            entry.0 += 1;
+            entry.1 = url.to_string();
         }
         let event = BlockedEvent {
             url: url.to_string(),
@@ -297,6 +443,19 @@ impl AdblockInner {
             .copied()
             .unwrap_or(0);
 
+        // Deduplicated per-domain counts, highest first, ties alphabetical.
+        let mut blocked_by_domain: Vec<BlockedDomainCount> = self
+            .blocked_by_domain
+            .iter()
+            .map(|(domain, (count, last_url))| BlockedDomainCount {
+                domain: domain.clone(),
+                count: *count,
+                last_url: last_url.clone(),
+            })
+            .collect();
+        blocked_by_domain
+            .sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.domain.cmp(&b.domain)));
+
         ShieldStatus {
             enabled: self.enabled,
             active_domain,
@@ -306,6 +465,7 @@ impl AdblockInner {
             disabled_domains: self.disabled_domains.iter().cloned().collect(),
             custom_rules_count: self.custom_rules.len(),
             recent_blocked: self.recent_blocked.clone(),
+            blocked_by_domain,
         }
     }
 
@@ -374,6 +534,7 @@ impl AdblockInner {
     fn reset_stats(&mut self) {
         self.total_blocked = 0;
         self.blocked_by_tab.clear();
+        self.blocked_by_domain.clear();
         self.recent_blocked.clear();
     }
 }
@@ -609,6 +770,113 @@ mod tests {
         assert!(script.ends_with("})();"));
         assert!(script.contains("}catch(e){}})();"));
         assert!(AdblockInner::build_shield_init_script(false).is_empty());
+    }
+
+    #[test]
+    fn test_youtube_ad_subresources_blocked_playback_allowed() {
+        let mut state = AdblockInner::new();
+        // Ad & telemetry subresources must be blocked at the network layer.
+        assert!(state.check_url(
+            "https://googleads.g.doubleclick.net/pagead/id",
+            "https://www.youtube.com/",
+            "xmlhttprequest",
+            Some("tab-1")
+        ));
+        assert!(state.check_url(
+            "https://tpc.googlesyndication.com/sodar/abc123.js",
+            "https://www.youtube.com/",
+            "script",
+            Some("tab-1")
+        ));
+        assert!(state.check_url(
+            "https://www.youtube.com/api/stats/ads?ver=2&el=detailpage",
+            "https://www.youtube.com/",
+            "xmlhttprequest",
+            Some("tab-1")
+        ));
+        assert!(state.check_url(
+            "https://www.youtube.com/pagead/interaction/i?id=abc",
+            "https://www.youtube.com/",
+            "xmlhttprequest",
+            Some("tab-1")
+        ));
+        assert!(state.check_url(
+            "https://www.youtube.com/ptracking?ptk=app",
+            "https://www.youtube.com/",
+            "image",
+            Some("tab-1")
+        ));
+        assert!(state.check_url(
+            "https://www.youtube.com/get_midroll_info?ver=u",
+            "https://www.youtube.com/",
+            "xmlhttprequest",
+            Some("tab-1")
+        ));
+        assert!(state.check_url(
+            "https://s.youtube.com/api/stats/qoe?cat=whatever&adformat=2_4_15",
+            "https://www.youtube.com/",
+            "xmlhttprequest",
+            Some("tab-1")
+        ));
+
+        // Normal YouTube playback must never be blocked.
+        assert!(!state.check_url(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "https://www.youtube.com/",
+            "document",
+            Some("tab-1")
+        ));
+        assert!(!state.check_url(
+            "https://rr1---sn-example.googlevideo.com/videoplayback?expire=123&ip=0.0.0.0",
+            "https://www.youtube.com/",
+            "media",
+            Some("tab-1")
+        ));
+        assert!(!state.check_url(
+            "https://www.youtube.com/youtubei/v1/player?key=AIzaSyA",
+            "https://www.youtube.com/",
+            "fetch",
+            Some("tab-1")
+        ));
+    }
+
+    #[test]
+    fn test_blocked_domain_aggregation_deduplicates() {
+        let mut state = AdblockInner::new();
+        // The same ad host hits three times, a second host once.
+        for _ in 0..3 {
+            assert!(state.check_url(
+                "https://googleads.g.doubleclick.net/pagead/id",
+                "https://www.youtube.com/",
+                "xmlhttprequest",
+                Some("tab-1")
+            ));
+        }
+        assert!(state.check_url(
+            "https://tpc.googlesyndication.com/sodar/x.js",
+            "https://www.youtube.com/",
+            "script",
+            Some("tab-1")
+        ));
+        let status = state.get_shield_status(None, Some("tab-1"));
+        assert_eq!(status.total_blocked, 4);
+        // Deduplicated: one entry per domain, sorted by count.
+        assert_eq!(status.blocked_by_domain.len(), 2);
+        assert_eq!(
+            status.blocked_by_domain[0].domain,
+            "googleads.g.doubleclick.net"
+        );
+        assert_eq!(status.blocked_by_domain[0].count, 3);
+        assert_eq!(
+            status.blocked_by_domain[1].domain,
+            "tpc.googlesyndication.com"
+        );
+        assert_eq!(status.blocked_by_domain[1].count, 1);
+        // Clearing the log wipes both counters and the aggregation.
+        state.reset_stats();
+        let cleared = state.get_shield_status(None, Some("tab-1"));
+        assert_eq!(cleared.total_blocked, 0);
+        assert!(cleared.blocked_by_domain.is_empty());
     }
 
     #[test]

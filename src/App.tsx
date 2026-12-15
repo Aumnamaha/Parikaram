@@ -73,6 +73,10 @@ function App() {
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [windowActive, setWindowActive] = useState(true);
   const [shieldPopoverOpen, setShieldPopoverOpen] = useState(false);
+  // Extensions popover lives here (not inside TopBar) so it can join the
+  // overlay-hidden coordination: while it is open the native child webviews
+  // are hidden, letting the shell's outside-click backdrop catch every click.
+  const [extensionsPopoverOpen, setExtensionsPopoverOpen] = useState(false);
   const [aboutOpen, setAboutOpen] = useState(false);
   const [theme, setTheme] = useState<ThemeId>(readStoredTheme);
 
@@ -437,7 +441,7 @@ function App() {
 
   // Single source of truth for whether native child webviews must be hidden.
   // The spatial start canvas is React-only, so it needs the webviews out of the way.
-  const overlayHidden = workMode || commandPaletteOpen || shieldPopoverOpen || downloadsOpen || startSurface || aboutOpen;
+  const overlayHidden = workMode || commandPaletteOpen || shieldPopoverOpen || downloadsOpen || extensionsPopoverOpen || startSurface || aboutOpen;
   // Native fullscreen hides all browser chrome; Zen mode hides it too but
   // keeps the windowed frame.
   const chromeHidden = zenMode || isFullscreen;
@@ -471,6 +475,10 @@ function App() {
         }
         if (downloadsOpen) {
           setDownloadsOpen(false);
+          return;
+        }
+        if (extensionsPopoverOpen) {
+          setExtensionsPopoverOpen(false);
           return;
         }
         if (findOpen) {
@@ -646,6 +654,8 @@ function App() {
             downloadsOpen={downloadsOpen}
             onDownloadsPopoverToggle={setDownloadsOpen}
             onDownloadsRefresh={refreshDownloads}
+            extensionsOpen={extensionsPopoverOpen}
+            onExtensionsPopoverToggle={setExtensionsPopoverOpen}
           />
         )}
 

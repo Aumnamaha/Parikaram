@@ -1028,6 +1028,10 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
                     )
                     .initialization_script(NEW_TAB_CLICK_SCRIPT)
                     .initialization_script(FULLSCREEN_INIT_SCRIPT)
+                    // Brave-style cosmetic + player-ad neutralizer (YouTube
+                    // ad containers hidden, pre-roll/mid-roll ads muted,
+                    // fast-forwarded and skipped).
+                    .initialization_script(crate::adblock::ADBLOCK_COSMETIC_SCRIPT)
                     .on_navigation(track_tab_navigation(app.clone(), aid.clone()))
                     // Permissions are answered here, never by a native prompt.
                     .on_permission_request({
@@ -1109,6 +1113,9 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
                     )
                     .initialization_script(NEW_TAB_CLICK_SCRIPT)
                     .initialization_script(FULLSCREEN_INIT_SCRIPT)
+                    // Brave-style cosmetic + player-ad neutralizer, same as
+                    // the primary pane.
+                    .initialization_script(crate::adblock::ADBLOCK_COSMETIC_SCRIPT)
                     .on_navigation(track_tab_navigation(app.clone(), sid.clone()))
                     .on_permission_request({
                         let handle = app.clone();

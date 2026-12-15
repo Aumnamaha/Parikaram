@@ -6,6 +6,12 @@ import { getHost } from "../lib/url";
 interface DownloadsPopoverProps {
   downloads: DownloadRecord[];
   onRefresh: () => void;
+  /**
+   * Viewport-anchored positioning (position: fixed) computed by the TopBar
+   * from the trigger button's bounding rect, so the popover is never clipped
+   * above the window or off-screen.
+   */
+  anchorStyle?: React.CSSProperties;
 }
 
 function StatusMark({ status }: { status: DownloadStatus }) {
@@ -26,7 +32,7 @@ function StatusMark({ status }: { status: DownloadStatus }) {
 }
 
 /** Recent download history with native Open / Show in Folder actions. */
-export function DownloadsPopover({ downloads, onRefresh }: DownloadsPopoverProps) {
+export function DownloadsPopover({ downloads, onRefresh, anchorStyle }: DownloadsPopoverProps) {
   const active = downloads.filter((download) => download.status === "in_progress").length;
 
   const clear = () => {
@@ -37,7 +43,8 @@ export function DownloadsPopover({ downloads, onRefresh }: DownloadsPopoverProps
     <div
       role="dialog"
       aria-label="Downloads"
-      className="glass animate-rise edge-light absolute right-0 top-full z-50 mt-2 w-[340px] overflow-hidden bg-[var(--glass-strong)]"
+      style={anchorStyle}
+      className="glass animate-rise edge-light z-50 w-[340px] overflow-y-auto bg-[var(--glass-strong)]"
     >
       <div className="flex items-center justify-between border-b border-[var(--stroke-soft)] px-3.5 py-2.5">
         <div className="flex items-center gap-2">
