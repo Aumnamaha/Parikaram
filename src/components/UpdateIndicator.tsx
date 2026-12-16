@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { CSSProperties } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Download, ExternalLink, LoaderCircle, RefreshCw, Sparkles } from "lucide-react";
+import { HAS_TAURI } from "../lib/tauri";
 const APP_VERSION = "0.3.3";
 
 type ReleaseAsset = { name: string; browser_download_url: string };
@@ -65,8 +66,16 @@ function formatDate(value?: string): string {
     : new Intl.DateTimeFormat(undefined, { dateStyle: "medium" }).format(date);
 }
 
-export function UpdateIndicator() {
-  const [open, setOpen] = useState(false);
+export function UpdateIndicator({
+  open: controlledOpen,
+  onOpenChange,
+}: {
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
+} = {}) {
+  const [localOpen, setLocalOpen] = useState(false);
+  const open = controlledOpen ?? localOpen;
+  const setOpen = onOpenChange ?? setLocalOpen;
   const [update, setUpdate] = useState<UpdateState>({ kind: "checking" });
   const [popoverPosition, setPopoverPosition] = useState<CSSProperties>({});
   const appInfoRef = useRef<AppInfo>({
@@ -143,7 +152,17 @@ export function UpdateIndicator() {
       document.removeEventListener("pointerdown", dismissOutside, true);
       document.removeEventListener("keydown", dismissEscape);
     };
-  }, [open]);
+  }, [open, setOpen]);
+
+  // The main shell window denies native popups, so target="_blank" links go
+  // nowhere. Hand the URL to the backend, which opens it in the system browser.
+  const openExternal = (url: string) => {
+    if (!HAS_TAURI) {
+      window.open(url, "_blank", "noreferrer");
+      return;
+    }
+    invoke("open_external_url", { url }).catch((error) => console.error("Failed to open URL:", error));
+  };
 
   const available = update.kind === "available";
   const checking = update.kind === "checking";
@@ -215,18 +234,22 @@ export function UpdateIndicator() {
           {update.kind === "available" && (
             <>
               {update.asset ? (
-                <a
-                  href={update.asset.browser_download_url}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="mt-3 flex items-center justify-between rounded-lg bg-emerald-500/15 px-3 py-2 text-[10.5px] font-medium text-emerald-300 transition-colors hover:bg-emerald-500/20"
-                >
-                  <span className="flex min-w-0 items-center gap-2">
-                    <Download size={13} />
-                    <span className="truncate">{update.asset.name}</span>
-                  </span>
-                  <ExternalLink size={12} className="ml-2 shrink-0" />
-                </a>
+                <>
+                  <button
+                    type="button"
+                    onClick={() => openExternal(update.asset!.browser_download_url)}
+                    className="mt-3 flex w-full items-center justify-between rounded-lg bg-emerald-500/15 px-3 py-2 text-left text-[10.5px] font-medium text-emerald-300 transition-colors hover:bg-emerald-500/20"
+                  >
+                    <span className="flex min-w-0 items-center gap-2">
+                      <Download size={13} />
+                      <span className="truncate">{update.asset.name}</span>
+                    </span>
+                    <ExternalLink size={12} className="ml-2 shrink-0" />
+                  </button>
+                  <p className="mt-1.5 text-[9.5px] leading-relaxed text-[var(--text-muted)]">
+                    Download the installer, then open it to install the update.
+                  </p>
+                </>
               ) : (
                 <p className="mt-3 rounded-lg bg-amber-500/10 px-3 py-2 text-[10px] leading-relaxed text-amber-200">
                   No installer was found for this device. Open the release page to choose one.
@@ -250,14 +273,15 @@ export function UpdateIndicator() {
               <RefreshCw size={11} className={checking ? "animate-spin" : ""} />
               Check again
             </button>
-            <a
-              href={update.kind === "available" ? update.release.html_url : RELEASES_PAGE}
-              target="_blank"
-              rel="noreferrer"
+            <button
+              type="button"
+              onClick={() =>
+                openExternal(update.kind === "available" ? update.release.html_url : RELEASES_PAGE)
+              }
               className="flex items-center gap-1 text-[9.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
             >
               GitHub Releases <ExternalLink size={10} />
-            </a>
+            </button>
           </div>
         </div>
       )}

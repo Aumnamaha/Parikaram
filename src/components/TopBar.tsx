@@ -49,6 +49,8 @@ interface TopBarProps {
   onShieldStatusChange: (status: ShieldStatus) => void;
   shieldOpen: boolean;
   onShieldPopoverToggle: (open: boolean) => void;
+  updateOpen?: boolean;
+  onUpdatePopoverToggle?: (open: boolean) => void;
   workMode?: boolean;
   onToggleWorkMode?: () => void;
   aiOpen?: boolean;
@@ -96,6 +98,8 @@ export function TopBar({
   onShieldStatusChange,
   shieldOpen,
   onShieldPopoverToggle,
+  updateOpen = false,
+  onUpdatePopoverToggle,
   workMode,
   onToggleWorkMode,
   downloads = [],
@@ -671,7 +675,7 @@ export function TopBar({
           )}
         </span>
 
-        <UpdateIndicator />
+        <UpdateIndicator open={updateOpen} onOpenChange={onUpdatePopoverToggle} />
 
         {onToggleAiSidebar && (
           <button

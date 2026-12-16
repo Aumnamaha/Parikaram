@@ -86,6 +86,7 @@ function App() {
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [windowActive, setWindowActive] = useState(true);
   const [shieldPopoverOpen, setShieldPopoverOpen] = useState(false);
+  const [updatePopoverOpen, setUpdatePopoverOpen] = useState(false);
   // Extensions popover lives here (not inside TopBar) so it can join the
   // overlay-hidden coordination: while it is open the native child webviews
   // are hidden, letting the shell's outside-click backdrop catch every click.
@@ -488,7 +489,7 @@ function App() {
 
   // Single source of truth for whether native child webviews must be hidden.
   // The spatial start canvas is React-only, so it needs the webviews out of the way.
-  const overlayHidden = workMode || commandPaletteOpen || shieldPopoverOpen || downloadsOpen || extensionsPopoverOpen || startSurface || aboutOpen;
+  const overlayHidden = workMode || commandPaletteOpen || shieldPopoverOpen || updatePopoverOpen || downloadsOpen || extensionsPopoverOpen || startSurface || aboutOpen;
   // Native fullscreen hides all browser chrome; Zen mode hides it too but
   // keeps the windowed frame.
   const chromeHidden = zenMode || isFullscreen;
@@ -518,6 +519,10 @@ function App() {
         }
         if (shieldPopoverOpen) {
           setShieldPopoverOpen(false);
+          return;
+        }
+        if (updatePopoverOpen) {
+          setUpdatePopoverOpen(false);
           return;
         }
         if (downloadsOpen) {
@@ -641,6 +646,7 @@ function App() {
     aboutOpen,
     commandPaletteOpen,
     shieldPopoverOpen,
+    updatePopoverOpen,
     downloadsOpen,
     extensionsPopoverOpen,
     drawerOpen,
@@ -699,6 +705,8 @@ function App() {
             onShieldStatusChange={setShieldStatus}
             shieldOpen={shieldPopoverOpen}
             onShieldPopoverToggle={setShieldPopoverOpen}
+            updateOpen={updatePopoverOpen}
+            onUpdatePopoverToggle={setUpdatePopoverOpen}
             workMode={workMode}
             onToggleWorkMode={() => setWorkMode((p) => !p)}
             downloads={downloads}
