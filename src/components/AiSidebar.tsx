@@ -37,6 +37,23 @@ const GEMINI_MODEL_KEY = "parikaram.neural.gemini.model";
 const GEMINI_PROFILE_KEY = "parikaram.neural.gemini.profile";
 const GEMINI_LOCAL_KEY_KEY = "parikaram.neural.gemini.key";
 
+function readPreference(key: string): string | null {
+  try {
+    return localStorage.getItem(key);
+  } catch (error) {
+    console.error(`Failed to read preference ${key}:`, error);
+    return null;
+  }
+}
+
+function writePreference(key: string, value: string): void {
+  try {
+    localStorage.setItem(key, value);
+  } catch (error) {
+    console.error(`Failed to save preference ${key}:`, error);
+  }
+}
+
 /**
  * Mirror of the Rust `normalize_openai_base_url`: trim whitespace and trailing
  * slashes, then append `/v1` when the URL has no path component so that
@@ -121,13 +138,13 @@ export function AiSidebar({ snap, onClose, onRefresh }: AiSidebarProps) {
 
   // Neural panel tab: local OpenAI-compatible provider vs Gemini cloud.
   const [panelTab, setPanelTab] = useState<"local" | "gemini">(() =>
-    localStorage.getItem(PANEL_TAB_KEY) === "gemini" ? "gemini" : "local",
+    readPreference(PANEL_TAB_KEY) === "gemini" ? "gemini" : "local",
   );
   const [geminiModel, setGeminiModel] = useState<string>(
-    () => localStorage.getItem(GEMINI_MODEL_KEY) || "gemini-2.5-flash",
+    () => readPreference(GEMINI_MODEL_KEY) || "gemini-2.5-flash",
   );
   const [geminiProfile, setGeminiProfile] = useState<string | null>(() =>
-    localStorage.getItem(GEMINI_PROFILE_KEY),
+    readPreference(GEMINI_PROFILE_KEY),
   );
   const [showGeminiAuthForm, setShowGeminiAuthForm] = useState(false);
   const [geminiEmailInput, setGeminiEmailInput] = useState("");
@@ -135,15 +152,15 @@ export function AiSidebar({ snap, onClose, onRefresh }: AiSidebarProps) {
   // Outside Tauri (plain Vite design review) the OS keychain is unavailable,
   // so the Gemini key falls back to localStorage purely for UI state.
   const [geminiLocalFallback, setGeminiLocalFallback] = useState(
-    () => !HAS_TAURI && !!localStorage.getItem(GEMINI_LOCAL_KEY_KEY),
+    () => !HAS_TAURI && !!readPreference(GEMINI_LOCAL_KEY_KEY),
   );
 
   // Persist the selected tab and Gemini model across sessions.
   useEffect(() => {
-    localStorage.setItem(PANEL_TAB_KEY, panelTab);
+    writePreference(PANEL_TAB_KEY, panelTab);
   }, [panelTab]);
   useEffect(() => {
-    localStorage.setItem(GEMINI_MODEL_KEY, geminiModel);
+    writePreference(GEMINI_MODEL_KEY, geminiModel);
   }, [geminiModel]);
 
   // Load providers on mount.

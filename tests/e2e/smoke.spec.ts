@@ -1,4 +1,4 @@
-﻿import { test, expect } from "./fixtures";
+import { test, expect } from "./fixtures";
 
 test.describe("Parikaram shell (functional)", () => {
   test("loads start surface with real controls and no overlay by default", async ({ page }) => {
@@ -34,7 +34,7 @@ test.describe("Parikaram shell (functional)", () => {
   test("start-page quick action creates a tab through tauri IPC contract", async ({ page }) => {
     await page.goto("/");
     await page.getByRole("button", { name: "Open https://github.com" }).click();
-    const tabs = await page.evaluate(() => (window as any).__PARIKARAM_TEST_STATE__.snapshot.tabs);
-    expect(tabs.some((t: any) => t.url === "https://github.com")).toBe(true);
+    const tabs = await page.evaluate(() => (window as unknown as { __PARIKARAM_TEST_STATE__: { snapshot: { tabs: { url: string }[] } } }).__PARIKARAM_TEST_STATE__.snapshot.tabs);
+    expect(tabs.some((t: { url: string }) => t.url === "https://github.com")).toBe(true);
   });
 });

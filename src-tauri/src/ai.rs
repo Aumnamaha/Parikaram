@@ -150,11 +150,128 @@ impl Default for AiInner {
 
 /// Shared state for AI provider management and streaming.
 #[allow(private_interfaces)]
-pub struct AiState(pub std::sync::Mutex<AiInner>);
+pub struct AiState(pub Arc<std::sync::Mutex<AiInner>>);
 
 impl Default for AiState {
     fn default() -> Self {
-        Self(std::sync::Mutex::new(AiInner::default()))
+        Self(Arc::new(std::sync::Mutex::new(AiInner::default())))
+    }
+}
+
+/// Owns the cancellation registration until every task exit, including aborts.
+struct StreamRegistration {
+    state: Arc<std::sync::Mutex<AiInner>>,
+    request_id: String,
+    flag: Arc<AtomicBool>,
+}
+
+impl Drop for StreamRegistration {
+    fn drop(&mut self) {
+        match self.state.lock() {
+            Ok(mut inner) => {
+                if inner.cancellation_flags.get(&self.request_id)
+                    .is_some_and(|current| Arc::ptr_eq(current, &self.flag))
+                {
+                    inner.cancellation_flags.remove(&self.request_id);
+                }
+            }
+            Err(error) => {
+                eprintln!("AI stream state was poisoned during cleanup: {error}");
+                let mut inner = error.into_inner();
+                if inner.cancellation_flags.get(&self.request_id)
+                    .is_some_and(|current| Arc::ptr_eq(current, &self.flag)) {
+                    inner.cancellation_flags.remove(&self.request_id);
+                }
+            }
+        }
+    }
+}
+
+/// Decode complete SSE lines as UTF-8 only after the newline arrives. This keeps
+/// split code points and split fields intact, and supports both LF and CRLF.
+#[derive(Default)]
+struct SseDecoder {
+    pending: Vec<u8>,
+    data: Vec<String>,
+    data_bytes: usize,
+}
+
+impl SseDecoder {
+    fn push(&mut self, bytes: &[u8]) -> Result<Vec<String>, String> {
+        const MAX_PENDING: usize = 2 * 1024 * 1024;
+        self.pending.extend_from_slice(bytes);
+        if self.pending.len() > MAX_PENDING {
+            return Err("SSE frame exceeds maximum size".into());
+        }
+        let mut events = Vec::new();
+        while let Some(end) = self.pending.iter().position(|byte| *byte == b'\n') {
+            let mut line: Vec<u8> = self.pending.drain(..=end).collect();
+            line.pop();
+            if line.last() == Some(&b'\r') { line.pop(); }
+            let line = std::str::from_utf8(&line).map_err(|error| format!("Invalid UTF-8 in SSE stream: {error}"))?;
+            if line.is_empty() {
+                if !self.data.is_empty() { events.push(self.data.join("\n")); self.data.clear(); self.data_bytes = 0; }
+            } else if let Some(value) = line.strip_prefix("data:") {
+                let value = value.strip_prefix(' ').unwrap_or(value);
+                self.data_bytes += value.len() + 1;
+                if self.data_bytes > MAX_PENDING { return Err("SSE frame exceeds maximum size".into()); }
+                self.data.push(value.to_string());
+            } else if line == "data" {
+                self.data_bytes += 1;
+                if self.data_bytes > MAX_PENDING { return Err("SSE frame exceeds maximum size".into()); }
+                self.data.push(String::new());
+            }
+        }
+        Ok(events)
+    }
+}
+
+fn build_chat_payload(kind: &str, model: &str, messages: &[ChatMessage], temperature: f32) -> Result<serde_json::Value, String> {
+    let mut payload = serde_json::Map::new();
+    payload.insert("model".into(), serde_json::json!(model));
+    payload.insert("stream".into(), serde_json::json!(true));
+    payload.insert("temperature".into(), serde_json::json!(if temperature.is_finite() { temperature } else { 0.7 }));
+    if kind == "anthropic" {
+        let system: Vec<&str> = messages.iter().filter(|m| m.role == "system").map(|m| m.content.as_str()).collect();
+        let conversation: Vec<&ChatMessage> = messages.iter().filter(|m| m.role != "system").collect();
+        if !system.is_empty() { payload.insert("system".into(), serde_json::json!(system.join("\n\n"))); }
+        payload.insert("messages".into(), serde_json::to_value(conversation).map_err(|e| e.to_string())?);
+        payload.insert("max_tokens".into(), serde_json::json!(4096));
+    } else {
+        payload.insert("messages".into(), serde_json::to_value(messages).map_err(|e| e.to_string())?);
+    }
+    Ok(serde_json::Value::Object(payload))
+}
+
+async fn wait_for_cancellation(cancelled: &AtomicBool) {
+    while !cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+async fn cancellable<F: std::future::Future>(future: F, cancelled: &AtomicBool) -> Result<F::Output, ()> {
+    use futures_util::future::{select, Either};
+    if cancelled.load(std::sync::atomic::Ordering::Relaxed) { return Err(()); }
+    match select(Box::pin(future), Box::pin(wait_for_cancellation(cancelled))).await {
+        Either::Left((output, _)) => Ok(output),
+        Either::Right(((), _)) => Err(()),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum StreamOutcome {
+    Done(String),
+    Error(String),
+    Cancelled,
+}
+
+#[derive(Default)]
+struct TerminalOnce(bool);
+impl TerminalOnce {
+    fn take(&mut self, outcome: StreamOutcome) -> Option<StreamOutcome> {
+        if self.0 { return None; }
+        self.0 = true;
+        Some(outcome)
     }
 }
 
@@ -484,10 +601,11 @@ pub async fn list_provider_models(
 
     let client = reqwest::Client::new();
     let mut builder = client.get(format!("{}/models", api_root));
-    if provider_info.requires_key {
-        if let Some(ref key_val) = key {
-            builder = builder.bearer_auth(key_val.as_str());
-        }
+    if provider_info.kind == "anthropic" {
+        builder = builder.header("anthropic-version", "2023-06-01");
+        if let Some(ref key_val) = key { builder = builder.header("x-api-key", key_val.as_str()); }
+    } else if provider_info.requires_key {
+        if let Some(ref key_val) = key { builder = builder.bearer_auth(key_val.as_str()); }
     }
 
     let resp = builder.send().await.map_err(|e| e.to_string())?;
@@ -516,219 +634,143 @@ pub async fn stream_ai_chat(
     _browser: State<'_, crate::browser::BrowserState>,
     req: ChatStreamRequest,
 ) -> Result<(), String> {
+    // Validate before registering; errors here are returned directly to invoke().
+    let (base_url, provider_kind, api_key) = {
+        let inner = ai.0.lock().map_err(|e| e.to_string())?;
+        let provider = inner.find_provider(&req.provider_id)
+            .ok_or_else(|| format!("Unknown provider: {}", req.provider_id))?;
+        let url = if let Some(ref override_url) = req.base_url_override {
+            validate_base_url_override(provider, &provider.base_url, override_url)?
+        } else {
+            normalize_openai_base_url(&provider.base_url)
+        };
+        (url, provider.kind.clone(), inner.get_api_key(&req.provider_id))
+    };
     let cancelled = Arc::new(AtomicBool::new(false));
     {
         let mut inner = ai.0.lock().map_err(|e| e.to_string())?;
-        inner
-            .cancellation_flags
-            .insert(req.request_id.clone(), cancelled.clone());
+        if inner.cancellation_flags.contains_key(&req.request_id) {
+            return Err(format!("Stream already active: {}", req.request_id));
+        }
+        inner.cancellation_flags.insert(req.request_id.clone(), cancelled.clone());
     }
-
-    // Extract provider info and URL, then drop lock before network call.
-    let (base_url, provider_kind) = {
-        let inner = ai.0.lock().map_err(|e| e.to_string())?;
-        let prov = inner
-            .find_provider(&req.provider_id)
-            .ok_or_else(|| format!("Unknown provider: {}", req.provider_id))?;
-        let url = if let Some(ref override_url) = req.base_url_override {
-            validate_base_url_override(prov, &prov.base_url, override_url)?
-        } else {
-            normalize_openai_base_url(&prov.base_url)
-        };
-        (url, prov.kind.clone())
+    let registration = StreamRegistration {
+        state: Arc::clone(&ai.0),
+        request_id: req.request_id.clone(),
+        flag: Arc::clone(&cancelled),
     };
 
-    // Get API key.
-    let api_key: Option<String> =
-        ai.0.lock()
-            .map_err(|e| e.to_string())?
-            .get_api_key(&req.provider_id);
-
-    // LM Studio rejects the placeholder `"local-model"` id: when the caller
-    // sends an empty or placeholder model, resolve the first actually loaded
-    // model (e.g. `qwen4-35b-a3b`) from `<base>/v1/models`.
-    let mut model = req.model.trim().to_string();
-    if req.provider_id == "lmstudio" && (model.is_empty() || model == "local-model") {
-        let client = reqwest::Client::new();
-        let mut builder = client.get(format!("{}/models", base_url));
-        if let Some(ref key) = api_key {
-            builder = builder.bearer_auth(key.as_str());
-        }
-        if let Ok(resp) = builder.send().await {
-            if let Ok(body) = resp.json::<serde_json::Value>().await {
-                if let Some(first_id) = body
-                    .get("data")
-                    .and_then(|v| v.as_array())
-                    .and_then(|arr| arr.first())
-                    .and_then(|o| o.get("id"))
-                    .and_then(|i| i.as_str())
-                {
-                    if !first_id.is_empty() {
-                        model = first_id.to_string();
-                    }
-                }
-            }
-        }
-        if model.is_empty() {
-            model = "local-model".to_string();
-        }
-    }
-
-    // Build messages with optional page context.
-    let mut messages = req.messages.clone();
-    if let Some(ref ctx) = req.page_context {
-        messages.insert(
-            0,
-            ChatMessage {
-                role: "system".into(),
-                content: format!("Page context:\n```html\n{}\n```", ctx),
-            },
-        );
-    }
-
-    let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
-    let mut payload = serde_json::Map::new();
-    payload.insert("model".into(), serde_json::Value::String(model.clone()));
-    payload.insert(
-        "messages".into(),
-        serde_json::to_value(&messages).map_err(|e| e.to_string())?,
-    );
-    payload.insert("stream".into(), serde_json::Value::Bool(true));
-    if let Some(num) = serde_json::Number::from_f64(req.temperature as f64) {
-        payload.insert("temperature".into(), serde_json::Value::Number(num));
-    } else {
-        payload.insert("temperature".into(), serde_json::json!(0.7));
-    }
-
-    let client = reqwest::Client::new();
-    let mut builder = client.post(&url).json(&serde_json::Value::Object(payload));
-    if provider_kind == "anthropic" {
-        builder = builder.header("anthropic-version", "2023-06-01");
-    }
-    if let Some(ref key) = api_key {
-        builder = builder.bearer_auth(key.as_str());
-    }
-
-    // Spawn streaming task.
     tauri::async_runtime::spawn(async move {
-        let mut full_text_buf = String::new();
-        let mut full_text_truncated = false;
-        const MAX_STREAM_TEXT_BYTES: usize = 512 * 1024;
-        let response = match builder.send().await {
-            Ok(resp) => resp,
-            Err(e) => {
-                let _ = app.emit(
-                    "ai-stream-error",
-                    AiStreamErrorEvent {
-                        request_id: req.request_id.clone(),
-                        error: e.to_string(),
-                    },
-                );
-                return;
-            }
-        };
-
-        // A wrong endpoint answers with a body that is not SSE, so report the
-        // status instead of ending with empty text.
-        let status = response.status();
-        if !status.is_success() {
-            let snippet: String = response
-                .text()
-                .await
-                .unwrap_or_default()
-                .trim()
-                .chars()
-                .take(200)
-                .collect();
-            let _ = app.emit(
-                "ai-stream-error",
-                AiStreamErrorEvent {
-                    request_id: req.request_id.clone(),
-                    error: format!("HTTP {}: {}", status, snippet),
-                },
-            );
-            return;
-        }
-
-        let mut stream = response.bytes_stream();
-
-        while let Some(chunk_result) = stream.next().await {
-            if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
-                let _ = app.emit(
-                    "ai-stream-error",
-                    AiStreamErrorEvent {
-                        request_id: req.request_id.clone(),
-                        error: "Cancelled by user".into(),
-                    },
-                );
-                break;
-            }
-            let chunk_bytes = match chunk_result {
-                Ok(bytes) => bytes,
-                Err(e) => {
-                    let _ = app.emit(
-                        "ai-stream-error",
-                        AiStreamErrorEvent {
-                            request_id: req.request_id.clone(),
-                            error: e.to_string(),
-                        },
-                    );
-                    break;
-                }
-            };
-            let text = match String::from_utf8(chunk_bytes.to_vec()) {
-                Ok(t) => t,
-                Err(_) => continue,
-            };
-
-            for line in text.lines() {
-                if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
-                    let _ = app.emit(
-                        "ai-stream-error",
-                        AiStreamErrorEvent {
-                            request_id: req.request_id.clone(),
-                            error: "Cancelled by user".into(),
-                        },
-                    );
-                    return;
-                }
-                if let Some(delta) = parse_sse_delta(&provider_kind, line) {
-                    if full_text_buf.len() + delta.len() <= MAX_STREAM_TEXT_BYTES {
-                        full_text_buf.push_str(&delta);
-                    } else {
-                        let remaining = MAX_STREAM_TEXT_BYTES.saturating_sub(full_text_buf.len());
-                        if remaining > 0 {
-                            let mut end = remaining;
-                            while end > 0 && !delta.is_char_boundary(end) {
-                                end -= 1;
+        let _registration = registration;
+        let mut model = req.model.trim().to_string();
+        let outcome = async {
+            if req.provider_id == "lmstudio" && (model.is_empty() || model == "local-model") {
+                let mut builder = reqwest::Client::new().get(format!("{base_url}/models"));
+                if let Some(ref key) = api_key { builder = builder.bearer_auth(key); }
+                match cancellable(builder.send(), &cancelled).await {
+                    Err(()) => return StreamOutcome::Cancelled,
+                    Ok(Ok(response)) => {
+                        match cancellable(response.json::<serde_json::Value>(), &cancelled).await {
+                            Err(()) => return StreamOutcome::Cancelled,
+                            Ok(Ok(body)) => {
+                                if let Some(id) = body.get("data").and_then(|v| v.as_array())
+                                    .and_then(|arr| arr.first()).and_then(|v| v.get("id"))
+                                    .and_then(|v| v.as_str()).filter(|id| !id.is_empty()) {
+                                    model = id.to_string();
+                                }
                             }
-                            full_text_buf.push_str(&delta[..end]);
+                            Ok(Err(error)) => eprintln!("LM Studio model discovery failed: {error}"),
                         }
-                        full_text_truncated = true;
                     }
-                    let _ = app.emit(
-                        "ai-stream-chunk",
-                        AiStreamChunkEvent {
-                            request_id: req.request_id.clone(),
-                            delta,
-                        },
-                    );
+                    Ok(Err(error)) => eprintln!("LM Studio model discovery failed: {error}"),
+                }
+                if model.is_empty() { model = "local-model".to_string(); }
+            }
+            let mut messages = req.messages.clone();
+            if let Some(ref context) = req.page_context {
+                messages.insert(0, ChatMessage { role: "system".into(), content: format!("Page context:\n```html\n{}\n```", context) });
+            }
+            let payload = match build_chat_payload(&provider_kind, &model, &messages, req.temperature) {
+                Ok(payload) => payload,
+                Err(error) => return StreamOutcome::Error(error),
+            };
+            let endpoint = if provider_kind == "anthropic" { "messages" } else { "chat/completions" };
+            let url = format!("{}/{}", base_url.trim_end_matches('/'), endpoint);
+            let mut builder = reqwest::Client::new().post(url).json(&payload);
+            if provider_kind == "anthropic" {
+                builder = builder.header("anthropic-version", "2023-06-01");
+                if let Some(ref key) = api_key { builder = builder.header("x-api-key", key.as_str()); }
+            } else if let Some(ref key) = api_key {
+                builder = builder.bearer_auth(key);
+            }
+            let response = match cancellable(builder.send(), &cancelled).await {
+                Err(()) => return StreamOutcome::Cancelled,
+                Ok(Err(error)) => return StreamOutcome::Error(error.to_string()),
+                Ok(Ok(response)) => response,
+            };
+            let status = response.status();
+            if !status.is_success() {
+                return StreamOutcome::Error(format!("HTTP {status}"));
+            }
+            let mut stream = response.bytes_stream();
+            let mut decoder = SseDecoder::default();
+            let mut full_text = String::new();
+            let mut truncated = false;
+            const MAX_STREAM_TEXT_BYTES: usize = 512 * 1024;
+            let mut received_end = false;
+            'stream: loop {
+                let next = match cancellable(stream.next(), &cancelled).await {
+                    Err(()) => return StreamOutcome::Cancelled,
+                    Ok(next) => next,
+                };
+                let bytes = match next {
+                    None => break,
+                    Some(Err(error)) => return StreamOutcome::Error(error.to_string()),
+                    Some(Ok(bytes)) => bytes,
+                };
+                let events = match decoder.push(&bytes) {
+                    Ok(events) => events,
+                    Err(error) => return StreamOutcome::Error(error),
+                };
+                for event in events {
+                    if event == "[DONE]" { received_end = true; break 'stream; }
+                    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&event) {
+                        if value.get("type").and_then(|v| v.as_str()) == Some("message_stop") { received_end = true; break 'stream; }
+                        if value.get("type").and_then(|v| v.as_str()) == Some("error") {
+                            return StreamOutcome::Error(format!("Provider stream error: {}", value.get("error").unwrap_or(&value)));
+                        }
+                    }
+                    if let Some(delta) = parse_sse_delta(&provider_kind, &event) {
+                        let remaining = MAX_STREAM_TEXT_BYTES.saturating_sub(full_text.len());
+                        let mut end = remaining.min(delta.len());
+                        while end > 0 && !delta.is_char_boundary(end) { end -= 1; }
+                        full_text.push_str(&delta[..end]);
+                        if end < delta.len() { truncated = true; }
+                        if let Err(error) = app.emit("ai-stream-chunk", AiStreamChunkEvent { request_id: req.request_id.clone(), delta }) {
+                            return StreamOutcome::Error(format!("Failed to emit stream chunk: {error}"));
+                        }
+                    }
                 }
             }
-        }
+            if !received_end && (!decoder.pending.is_empty() || !decoder.data.is_empty()) {
+                return StreamOutcome::Error("Incomplete SSE frame at end of stream".into());
+            }
+            if truncated { full_text.push_str("\n\n[response truncated]"); }
+            StreamOutcome::Done(full_text)
+        }.await;
 
-        if full_text_truncated {
-            full_text_buf.push_str("\n\n[response truncated]");
-        }
-        let _ = app.emit(
-            "ai-stream-done",
-            AiStreamDoneEvent {
-                request_id: req.request_id,
-                full_text: full_text_buf,
-                provider_id: req.provider_id,
-                model,
-            },
-        );
+        // One terminal match only. Cancellation uses the existing error event
+        // contract, so current clients can surface it without a protocol change.
+        let mut terminal = TerminalOnce::default();
+        let Some(outcome) = terminal.take(outcome) else { return; };
+        let emitted = match outcome {
+            StreamOutcome::Done(full_text) => app.emit("ai-stream-done", AiStreamDoneEvent {
+                request_id: req.request_id.clone(), full_text, provider_id: req.provider_id.clone(), model,
+            }),
+            StreamOutcome::Error(error) => app.emit("ai-stream-error", AiStreamErrorEvent { request_id: req.request_id.clone(), error }),
+            StreamOutcome::Cancelled => app.emit("ai-stream-error", AiStreamErrorEvent { request_id: req.request_id.clone(), error: "Cancelled by user".into() }),
+        };
+        if let Err(error) = emitted { eprintln!("Failed to emit AI stream terminal event: {error}"); }
     });
 
     Ok(())
@@ -752,6 +794,51 @@ pub async fn cancel_ai_stream(state: State<'_, AiState>, request_id: String) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sse_decoder_preserves_split_utf8_and_frames() {
+        let bytes = "data: {\"choices\":[{\"delta\":{\"content\":\"€\"}}]}\r\n\r\n: keepalive\n\ndata: [DONE]\n\n".as_bytes();
+        let euro = bytes.windows(3).position(|part| part == "€".as_bytes()).expect("euro");
+        let mut decoder = SseDecoder::default();
+        let mut events = Vec::new();
+        for part in [&bytes[..euro + 1], &bytes[euro + 1..euro + 2], &bytes[euro + 2..euro + 7], &bytes[euro + 7..]] {
+            events.extend(decoder.push(part).expect("valid SSE"));
+        }
+        assert_eq!(events.len(), 2);
+        assert_eq!(parse_sse_delta("openai", &events[0]).as_deref(), Some("€"));
+        assert_eq!(events[1], "[DONE]");
+    }
+
+    #[test]
+    fn stream_registration_removes_its_flag_on_drop() {
+        let state = Arc::new(std::sync::Mutex::new(AiInner::default()));
+        let flag = Arc::new(AtomicBool::new(false));
+        state.lock().expect("lock").cancellation_flags.insert("id".into(), flag.clone());
+        {
+            let _registration = StreamRegistration { state: state.clone(), request_id: "id".into(), flag };
+            assert!(state.lock().expect("lock").cancellation_flags.contains_key("id"));
+        }
+        assert!(!state.lock().expect("lock").cancellation_flags.contains_key("id"));
+    }
+
+    #[test]
+    fn terminal_event_is_accepted_only_once() {
+        let mut terminal = TerminalOnce::default();
+        assert_eq!(terminal.take(StreamOutcome::Cancelled), Some(StreamOutcome::Cancelled));
+        assert_eq!(terminal.take(StreamOutcome::Done("incorrect".into())), None);
+        assert_eq!(terminal.take(StreamOutcome::Error("incorrect".into())), None);
+    }
+
+    #[test]
+    fn anthropic_payload_has_top_level_system_and_messages() {
+        let messages = vec![ChatMessage { role: "system".into(), content: "rules".into() }, ChatMessage { role: "user".into(), content: "hello".into() }];
+        let payload = build_chat_payload("anthropic", "claude-test", &messages, 0.7).expect("payload");
+        assert_eq!(payload["system"], "rules");
+        assert_eq!(payload["messages"].as_array().expect("messages").len(), 1);
+        assert_eq!(payload["messages"][0]["role"], "user");
+        assert_eq!(payload["max_tokens"], 4096);
+        assert_eq!(payload["stream"], true);
+    }
 
     #[test]
     fn test_default_providers_include_lmstudio_and_ollama() {

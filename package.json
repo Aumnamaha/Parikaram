@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
+    "lint": "eslint . --max-warnings=0",
     "preview": "vite preview",
     "tauri": "tauri",
     "version": "node scripts/sync-version.mjs",
