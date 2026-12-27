@@ -19,14 +19,23 @@ import {
   Layers,
   Puzzle,
   Download,
+  ExternalLink,
+  Users,
+  UserPlus,
   X,
 } from "lucide-react";
 import type { BrowserSnapshot, HistoryChangedPayload, HistoryState, SplitOrientation } from "../types/browser";
 import { HAS_TAURI } from "../lib/tauri";
-import type { ShieldStatus, DownloadRecord } from "../types/store";
+import type { ShieldStatus, DownloadRecord, DownloadProgressPayload } from "../types/store";
 import { DownloadsPopover } from "./DownloadsPopover";
 import type { DragRegionStyle } from "../types/style";
 import { getHost } from "../lib/url";
+import {
+  buildGoogleAuthContinueUrl,
+  getGoogleAccountSlot,
+  isGoogleWorkspaceUrl,
+  rewriteGoogleAccountSlotUrl,
+} from "../lib/googleAccounts";
 import { isStartUrl } from "../lib/start-page";
 import { formatShortcut } from "../utils/shortcuts";
 import { ShortcutBadge } from "./ShortcutBadge";
@@ -58,8 +67,13 @@ interface TopBarProps {
   downloadsOpen?: boolean;
   onDownloadsPopoverToggle?: (open: boolean) => void;
   onDownloadsRefresh?: () => void;
+  /** Latest live WebView2 download progress (ring animation + popover bar). */
+  downloadProgress?: DownloadProgressPayload | null;
   extensionsOpen?: boolean;
   onExtensionsPopoverToggle?: (open: boolean) => void;
+  /** Native Google account-switcher popover (same-tab /u/<n>/ switching). */
+  accountsOpen?: boolean;
+  onAccountsPopoverToggle?: (open: boolean) => void;
 }
 
 const drag: DragRegionStyle = { WebkitAppRegion: "drag" };
@@ -106,8 +120,11 @@ export function TopBar({
   downloadsOpen = false,
   onDownloadsPopoverToggle,
   onDownloadsRefresh,
+  downloadProgress = null,
   extensionsOpen = false,
   onExtensionsPopoverToggle,
+  accountsOpen = false,
+  onAccountsPopoverToggle,
 }: TopBarProps) {
   const [omniboxDraft, setOmniboxDraft] = useState<string | null>(null);
   const [aboutOpen, setAboutOpen] = useState(false);
@@ -120,21 +137,36 @@ export function TopBar({
   const downloadsPanelRef = useRef<HTMLSpanElement>(null);
   const splitBtnRef = useRef<HTMLButtonElement>(null);
   const splitPanelRef = useRef<HTMLDivElement>(null);
+  const accountsBtnRef = useRef<HTMLButtonElement>(null);
+  const accountsPanelRef = useRef<HTMLDivElement>(null);
   const [splitOpen, setSplitOpen] = useState(false);
   const [shieldAnchor, setShieldAnchor] = useState<PopoverAnchor>({ top: 48, right: 12 });
   const [splitAnchor, setSplitAnchor] = useState<PopoverAnchor>({ top: 48, right: 12 });
   const [downloadsAnchor, setDownloadsAnchor] = useState<PopoverAnchor>({ top: 48, right: 12 });
+  const [accountsAnchor, setAccountsAnchor] = useState<PopoverAnchor>({ top: 48, right: 12 });
   const [extensionsAnchor, setExtensionsAnchor] = useState<PopoverAnchor>({ top: 48, right: 12 });
   // WebView2 native CanGoBack/CanGoForward for the active tab (SPA-aware on
   // YouTube/Shorts); `null` fields mean "unknown" and keep buttons enabled.
   const [historyEntry, setHistoryEntry] = useState<{ tabId: string; state: HistoryState | null } | null>(null);
   const activeDownloads = downloads.filter((download) => download.status === "in_progress").length;
+  // Live native DownloadOperation progress drives the button ring; the
+  // completed phase keeps a brief green bounce before App clears it.
+  const liveDownload =
+    downloadProgress &&
+    (downloadProgress.phase === "started" || downloadProgress.phase === "progress")
+      ? downloadProgress
+      : null;
+  const justCompletedDownload =
+    downloadProgress && downloadProgress.phase === "completed" ? downloadProgress : null;
 
   const activeTab = snap?.tabs.find((t) => t.id === snap?.active_tab_id) ?? null;
   const activeUrl = activeTab?.url ?? "";
   const startSurface = isStartUrl(activeUrl);
   const activeDomain = startSurface ? "" : getHost(activeUrl);
   const historyState = historyEntry && historyEntry.tabId === snap?.active_tab_id ? historyEntry.state : null;
+  // Native Google account switcher: shown on Google Workspace hosts only.
+  const isGoogleWorkspace = isGoogleWorkspaceUrl(activeUrl);
+  const googleAccountSlot = getGoogleAccountSlot(activeUrl);
 
   // Show whatever the user is typing; otherwise follow the active tab's URL.
   const omniboxValue = omniboxDraft ?? (startSurface ? "" : activeUrl);
@@ -192,6 +224,22 @@ export function TopBar({
       .catch(console.error);
   };
 
+  // Same-tab navigation of the active tab - the instant YouTube-style
+  // account switch (`/u/<n>/` rewrite) and the AddSession/AccountChooser
+  // round-trip both ride this single path.
+  const navigateActiveTab = (url: string) => {
+    if (!snap?.active_tab_id) return;
+    invoke("navigate_tab", { tabId: snap.active_tab_id, input: url })
+      .then(onRefresh)
+      .catch(console.error);
+  };
+
+  const switchGoogleAccountSlot = (slot: number) => {
+    const target = rewriteGoogleAccountSlotUrl(activeUrl, slot);
+    onAccountsPopoverToggle?.(false);
+    if (target) navigateActiveTab(target);
+  };
+
   const handleWindowAction = async (action: "minimize" | "maximize" | "close") => {
     try {
       const win = getCurrentWindow();
@@ -207,14 +255,15 @@ export function TopBar({
   // Every TopBar popover is rendered `position: fixed` below its trigger,
   // clamped so it can never extend above the window top (y < 0) or off the
   // right edge: the header, stats and footer stay 100% visible.
-  const anyPopoverOpen = shieldOpen || downloadsOpen || extensionsOpen || splitOpen;
+  const anyPopoverOpen = shieldOpen || downloadsOpen || extensionsOpen || splitOpen || accountsOpen;
 
   const closeAllPopovers = useCallback(() => {
     onShieldPopoverToggle(false);
     onDownloadsPopoverToggle?.(false);
     onExtensionsPopoverToggle?.(false);
+    onAccountsPopoverToggle?.(false);
     setSplitOpen(false);
-  }, [onShieldPopoverToggle, onDownloadsPopoverToggle, onExtensionsPopoverToggle]);
+  }, [onShieldPopoverToggle, onDownloadsPopoverToggle, onExtensionsPopoverToggle, onAccountsPopoverToggle]);
 
   const anchorFor = (el: HTMLElement | null): PopoverAnchor => {
     if (!el) return { top: 48, right: 12 };
@@ -249,6 +298,11 @@ export function TopBar({
     if (nextOpen) setDownloadsAnchor(anchorFor(downloadsBtnRef.current));
     onDownloadsPopoverToggle?.(nextOpen);
   };
+  const toggleAccountsPopover = () => {
+    const nextOpen = !accountsOpen;
+    if (nextOpen) setAccountsAnchor(anchorFor(accountsBtnRef.current));
+    onAccountsPopoverToggle?.(nextOpen);
+  };
   const toggleExtensionsPopover = () => {
     const nextOpen = !extensionsOpen;
     if (nextOpen) setExtensionsAnchor(anchorFor(extensionsBtnRef.current));
@@ -265,20 +319,30 @@ export function TopBar({
     // on the transparent backdrop closes every open popover immediately.
     const onPointerDown = (e: PointerEvent) => {
       const target = e.target as Node;
-      const insidePanel = [shieldPanelRef, extensionsPanelRef, downloadsPanelRef, splitPanelRef].some(
-        (ref) => ref.current?.contains(target),
-      );
+      const insidePanel = [
+        shieldPanelRef,
+        extensionsPanelRef,
+        downloadsPanelRef,
+        splitPanelRef,
+        accountsPanelRef,
+      ].some((ref) => ref.current?.contains(target));
       if (!insidePanel) closeAllPopovers();
     };
     // The webpage area is a native child webview sitting above the React
     // shell; clicking it blurs the shell window, so blur also dismisses the
     // popover instead of leaving it stuck open until Esc.
     const onBlur = () => closeAllPopovers();
+    // Escape dismisses every open popover as well.
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") closeAllPopovers();
+    };
     document.addEventListener("pointerdown", onPointerDown, true);
     window.addEventListener("blur", onBlur);
+    document.addEventListener("keydown", onKeyDown);
     return () => {
       document.removeEventListener("pointerdown", onPointerDown, true);
       window.removeEventListener("blur", onBlur);
+      document.removeEventListener("keydown", onKeyDown);
     };
   }, [anyPopoverOpen, closeAllPopovers]);
 
@@ -431,6 +495,104 @@ export function TopBar({
             className="fixed inset-0 z-40"
             onPointerDown={closeAllPopovers}
           />
+        )}
+
+        {/* Native Google account switcher (Google Workspace hosts only):
+            same-tab /u/<n>/ switching + AddSession/AccountChooser, exactly
+            the mechanism that makes YouTube multi-account work natively. */}
+        {isGoogleWorkspace && hasActiveTab && (
+          <button
+            ref={accountsBtnRef}
+            onClick={toggleAccountsPopover}
+            aria-expanded={accountsOpen}
+            aria-haspopup="menu"
+            aria-label={`Google accounts, active account ${googleAccountSlot + 1}`}
+            title="Google account switcher (same-tab, like YouTube)"
+            className={`${toolbarBtn(accountsOpen)} gap-1.5 px-2 text-[10.5px] font-medium`}
+          >
+            <Users size={14} />
+            <span>Accounts</span>
+            <span className="mono rounded-full bg-[var(--glass-hover)] px-1.5 py-[1px] text-[9px] text-[var(--text-secondary)]">
+              #{googleAccountSlot + 1}
+            </span>
+          </button>
+        )}
+
+        {isGoogleWorkspace && accountsOpen && (
+          <div
+            ref={accountsPanelRef}
+            role="menu"
+            aria-label="Google accounts"
+            style={panelStyle(accountsAnchor)}
+            className="glass animate-rise edge-light w-72 bg-[var(--glass-strong)] p-1.5"
+          >
+            <div className="flex items-center justify-between border-b border-[var(--stroke-soft)] px-2 py-1.5">
+              <span className="text-[11.5px] font-medium">Google Accounts</span>
+              <span className="mono rounded-full bg-[var(--glass-quiet)] px-2 py-[2px] text-[9px] text-[var(--text-muted)]">
+                Account #{googleAccountSlot + 1} (/u/{googleAccountSlot})
+              </span>
+            </div>
+
+            <div className="mt-1.5 space-y-0.5">
+              {[0, 1, 2, 3].map((slot) => {
+                const active = slot === googleAccountSlot;
+                return (
+                  <button
+                    key={slot}
+                    role="menuitem"
+                    onClick={() => switchGoogleAccountSlot(slot)}
+                    className={`flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[11px] transition-colors ${
+                      active
+                        ? "bg-white/[0.08] text-[var(--text-primary)]"
+                        : "text-[var(--text-secondary)] hover:bg-[var(--glass-hover)] hover:text-[var(--text-primary)]"
+                    }`}
+                  >
+                    <Users size={12} />
+                    <span className="flex-1">Account {slot + 1}</span>
+                    <span className="mono text-[9px] text-[var(--text-muted)]">/u/{slot}</span>
+                    {active && (
+                      <span className="mono text-[9px] text-emerald-500">active</span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="my-1 h-px bg-[var(--stroke-soft)]" />
+
+            <button
+              role="menuitem"
+              onClick={() => {
+                onAccountsPopoverToggle?.(false);
+                navigateActiveTab(buildGoogleAuthContinueUrl("AddSession", activeUrl));
+              }}
+              className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[11px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--glass-hover)] hover:text-[var(--text-primary)]"
+            >
+              <UserPlus size={12} /> Add / Sign in to Another Account
+            </button>
+            <button
+              role="menuitem"
+              onClick={() => {
+                onAccountsPopoverToggle?.(false);
+                navigateActiveTab(buildGoogleAuthContinueUrl("AccountChooser", activeUrl));
+              }}
+              className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[11px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--glass-hover)] hover:text-[var(--text-primary)]"
+            >
+              <Users size={12} /> Choose Account (AccountChooser)
+            </button>
+            <button
+              role="menuitem"
+              onClick={() => {
+                onAccountsPopoverToggle?.(false);
+                invoke("create_tab", { url: "https://myaccount.google.com/", pinned: false })
+                  .then(onRefresh)
+                  .catch(console.error);
+              }}
+              className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[11px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--glass-hover)] hover:text-[var(--text-primary)]"
+            >
+              <ExternalLink size={12} /> Manage Google Account
+            </button>
+          </div>
         )}
 
         <button
@@ -655,21 +817,78 @@ export function TopBar({
             onClick={toggleDownloadsPopover}
             aria-expanded={downloadsOpen}
             aria-haspopup="dialog"
-            aria-label={activeDownloads > 0 ? `Downloads, ${activeDownloads} active` : "Downloads"}
-            title={activeDownloads > 0 ? `Downloads · ${activeDownloads} active` : "Downloads"}
-            className={`${toolbarBtn(downloadsOpen)} w-8 ${activeDownloads > 0 ? "text-[var(--accent)]" : ""}`}
+            aria-label={
+              liveDownload
+                ? `Downloads, ${liveDownload.progressPercent}% of ${liveDownload.fileName}`
+                : activeDownloads > 0
+                  ? `Downloads, ${activeDownloads} active`
+                  : "Downloads"
+            }
+            title={
+              liveDownload
+                ? `Downloading ${liveDownload.fileName} · ${liveDownload.progressPercent}%`
+                : justCompletedDownload
+                  ? `Downloaded ${justCompletedDownload.fileName}`
+                  : activeDownloads > 0
+                    ? `Downloads · ${activeDownloads} active`
+                    : "Downloads"
+            }
+            className={`${toolbarBtn(downloadsOpen)} relative w-8 ${
+              liveDownload || activeDownloads > 0
+                ? "text-[var(--accent)]"
+                : justCompletedDownload
+                  ? "text-emerald-400"
+                  : ""
+            }`}
           >
-            <Download
-              size={14}
-              aria-hidden="true"
-              className={activeDownloads > 0 ? "animate-pulse" : undefined}
-            />
+            <span className="relative inline-flex">
+              <Download
+                size={14}
+                aria-hidden="true"
+                className={
+                  liveDownload
+                    ? "animate-pulse"
+                    : justCompletedDownload
+                      ? "animate-bounce"
+                      : undefined
+                }
+              />
+              {liveDownload && (
+                <svg
+                  className="pointer-events-none absolute -left-[6px] -top-[6px] h-[26px] w-[26px] -rotate-90"
+                  viewBox="0 0 26 26"
+                  aria-hidden="true"
+                >
+                  <circle
+                    cx="13"
+                    cy="13"
+                    r="11"
+                    fill="none"
+                    stroke="var(--stroke-soft)"
+                    strokeWidth="2"
+                  />
+                  <circle
+                    cx="13"
+                    cy="13"
+                    r="11"
+                    fill="none"
+                    stroke="var(--accent)"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeDasharray={2 * Math.PI * 11}
+                    strokeDashoffset={2 * Math.PI * 11 * (1 - liveDownload.progressPercent / 100)}
+                    className="transition-[stroke-dashoffset] duration-300"
+                  />
+                </svg>
+              )}
+            </span>
           </button>
 
           {downloadsOpen && (
             <DownloadsPopover
               downloads={downloads}
               onRefresh={() => onDownloadsRefresh?.()}
+              progress={liveDownload}
               anchorStyle={panelStyle(downloadsAnchor)}
             />
           )}

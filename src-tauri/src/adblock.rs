@@ -101,6 +101,104 @@ pub const DEFAULT_FILTER_RULES: &[&str] = &[
     "/ad-banner",
     "||ads.yahoo.com^",
     "||yimg.com/*/ad",
+    // --- Ad exchanges, SSPs and ad-serving CDNs ---
+    "||adnxs.com^",
+    "||adnxs-simple.com^",
+    "||rubiconproject.com^",
+    "||pubmatic.com^",
+    "||openx.net^",
+    "||casalemedia.com^",
+    "||advertising.com^",
+    "||amazon-adsystem.com^",
+    "||adsafeprotected.com^",
+    "||moatads.com^",
+    "||2mdn.net^",
+    "||serving-sys.com^",
+    "||media.net^",
+    "||adroll.com^",
+    "||adform.net^",
+    "||smartadserver.com^",
+    "||adsrvr.org^",
+    "||agkn.com^",
+    "||demdex.net^",
+    "||everesttech.net^",
+    "||bluekai.com^",
+    "||krxd.net^",
+    "||tapad.com^",
+    "||admantx.com^",
+    "||adition.com^",
+    "||adkernel.com^",
+    "||doubleverify.com^",
+    "||adsymptotic.com^",
+    "||atdmt.com^",
+    "||yieldmanager.com^",
+    "||indexww.com^",
+    "||33across.com^",
+    "||gumgum.com^",
+    "||districtm.io^",
+    "||yieldmo.com^",
+    "||sharethrough.com^",
+    "||connatix.com^",
+    "||spotxchange.com^",
+    "||spotx.tv^",
+    "||innovid.com^",
+    "||springserve.com^",
+    "||loopme.me^",
+    "||teads.tv^",
+    "||cpmstar.com^",
+    "||imasdk.googleapis.com^",
+    // --- Ad-heavy / popunder / native ad networks ---
+    "||mgid.com^",
+    "||propellerads.com^",
+    "||propellerclick.com^",
+    "||onclickads.net^",
+    "||popads.net^",
+    "||popcash.net^",
+    "||adsterra.com^",
+    "||adskeeper.com^",
+    "||revcontent.com^",
+    "||zergnet.com^",
+    "||bidvertiser.com^",
+    "||clickadu.com^",
+    "||hilltopads.net^",
+    "||adcash.com^",
+    "||exoclick.com^",
+    "||juicyads.com^",
+    "||trafficjunky.com^",
+    "||ero-advertising.com^",
+    "||adnium.com^",
+    "||trafficstars.com^",
+    // --- More analytics / session replay trackers ---
+    "||analytics.google.com^",
+    "||clarity.ms^",
+    "||fullstory.com^",
+    "||inspectlet.com^",
+    "||mouseflow.com^",
+    "||crazyegg.com^",
+    "||luckyorange.com^",
+    "||mc.yandex.ru^",
+    "||statcounter.com^",
+    "||chartbeat.com^",
+    "||parsely.com^",
+    "||permutive.com^",
+    "||px.ads.linkedin.com^",
+    "||ads.linkedin.com^",
+    "||ads.pinterest.com^",
+    "||ads.tiktok.com^",
+    "||ads-api.twitter.com^",
+    "||ads.reddit.com^",
+    // --- Ad script / frame URL patterns ---
+    "/adsbygoogle.js",
+    "/gpt.js",
+    "/prebid.js",
+    "/prebid/",
+    "/adframe",
+    "/adserve/",
+    "/adsense/",
+    "/adfox/",
+    "/advert/",
+    "/sponsored/",
+    "/promo-banner",
 ];
 
 /// Emitted once per request the native filter answers itself, so the Shields
@@ -116,15 +214,42 @@ pub const ADBLOCK_COSMETIC_SCRIPT: &str = r#"(() => {
   if (window.__parikaramAdblockCosmetic) return;
   window.__parikaramAdblockCosmetic = true;
   const HIDE_SELECTORS = [
+    // YouTube ads
     'ytd-ad-slot-renderer',
+    'ytd-in-feed-ad-layout-renderer',
     'ytd-promoted-sparkles-web-renderer',
+    'ytd-promoted-video-renderer',
     'ytd-display-ad-renderer',
+    'ytd-companion-slot-renderer',
+    'ytd-action-companion-ad-renderer',
     '#masthead-ad',
+    '#player-ads',
     'ytd-banner-promo-renderer',
+    'ytd-statement-banner-renderer',
     '.ytp-ad-overlay-container',
     '.ytp-ad-text-overlay',
+    '.ytp-ad-player-overlay',
+    '.ytp-ad-player-overlay-layout',
+    '.ytp-ad-image-overlay',
+    '.ytp-ad-module',
     'ytd-rich-item-renderer:has(ytd-ad-slot-renderer)',
+    // General web ads
     'ins.adsbygoogle',
+    '.adsbygoogle',
+    '[data-ad-client]',
+    '[data-ad-slot]',
+    '[id^="div-gpt-ad"]',
+    '[id^="google_ads_iframe"]',
+    'iframe[id^="google_ads_iframe"]',
+    'iframe[name^="google_ads_iframe"]',
+    'iframe[src*="doubleclick.net"]',
+    'iframe[src*="googlesyndication.com"]',
+    'iframe[src*="amazon-adsystem.com"]',
+    'iframe[src*="/adframe"]',
+    '[class*="ad-banner"]',
+    '[class*="advertisement"]',
+    '[id*="ad-banner"]',
+    '[aria-label="Advertisement"]',
   ];
   const injectStyles = () => {
     try {
@@ -137,22 +262,52 @@ pub const ADBLOCK_COSMETIC_SCRIPT: &str = r#"(() => {
     } catch (e) {}
   };
   const isYouTube = () => /(^|\.)youtube\.com$/.test(location.hostname);
+  // Remembers when Shields muted the player for an ad, so normal audio comes
+  // back once the ad is over instead of staying silent for the video.
+  let mutedForAd = false;
   // Player guard: only ever acts while the player carries the `.ad-showing`
   // class YouTube itself sets during an ad, so regular videos are untouched.
   const guardPlayer = () => {
     try {
       if (!isYouTube()) return;
-      document.querySelectorAll('.html5-video-player.ad-showing video').forEach((video) => {
-        video.muted = true;
-        if (isFinite(video.duration) && video.duration > 0) {
-          video.currentTime = Math.max(video.duration - 0.2, 0);
+      const adPlayers = document.querySelectorAll('.html5-video-player.ad-showing');
+      if (adPlayers.length === 0) {
+        if (mutedForAd) {
+          document.querySelectorAll('.html5-video-player video').forEach((video) => {
+            try { video.muted = false; } catch (e) {}
+          });
+          mutedForAd = false;
         }
+        return;
+      }
+      adPlayers.forEach((player) => {
+        const video = player.querySelector('video');
+        if (video) {
+          if (!video.muted) {
+            try { video.muted = true; mutedForAd = true; } catch (e) {}
+          }
+          if (isFinite(video.duration) && video.duration > 0) {
+            const target = Math.max(video.duration - 0.1, 0);
+            if (video.currentTime < target - 0.5) {
+              try { video.currentTime = target; } catch (e) {}
+            }
+          }
+        }
+        player
+          .querySelectorAll(
+            '.ytp-ad-skip-button, .ytp-ad-skip-button-modern, .ytp-skip-ad-button, .ytp-ad-skip-button-slot button'
+          )
+          .forEach((btn) => {
+            try { btn.click(); } catch (e) {}
+          });
       });
       document
         .querySelectorAll('.ytp-ad-skip-button, .ytp-ad-skip-button-modern, .ytp-skip-ad-button')
         .forEach((btn) => {
           try { btn.click(); } catch (e) {}
         });
+      // Re-hide injected ad overlays after YouTube re-renders them.
+      if (!document.querySelector('style[data-parikaram-shields]')) injectStyles();
     } catch (e) {}
   };
   const start = () => {
@@ -165,7 +320,7 @@ pub const ADBLOCK_COSMETIC_SCRIPT: &str = r#"(() => {
         guardPlayer();
       }).observe(document.documentElement || document, { childList: true, subtree: true });
     } catch (e) {}
-    setInterval(guardPlayer, 500);
+    setInterval(guardPlayer, 250);
   };
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', start);
@@ -486,17 +641,19 @@ impl AdblockInner {
             return String::new();
         }
 
-        // Build a JS pattern list from our filter rules
+        // Build a JS pattern list from our block-only host rules (`||`).
+        // Allow-list exceptions (`@@`) and wildcard rules are left to the
+        // native filter, which evaluates them in order.
         let host_patterns: Vec<String> = DEFAULT_FILTER_RULES
             .iter()
             .filter(|r| r.starts_with("||"))
-            .map(|r| {
-                let domain = if r.ends_with('^') {
-                    &r[2..r.len() - 1]
-                } else {
-                    &r[2..]
-                };
-                format!("'{}'", domain.trim_start_matches('.'))
+            .filter_map(|r| {
+                let body = r[2..].trim();
+                if body.is_empty() || body.contains('*') || body.contains('\'') {
+                    return None;
+                }
+                let domain = body.strip_suffix('^').unwrap_or(body);
+                Some(format!("'{}'", domain.trim_start_matches('.')))
             })
             .collect();
 
@@ -509,7 +666,7 @@ impl AdblockInner {
         js.push_str("var _ofetch=window.fetch;window.fetch=function(){var a=arguments;if(_b(a[0])){console.log('[Parikaram Shield] Blocked:',a[0]);return Promise.resolve(new Response('',{status:204}))}return _ofetch.apply(window,a)};");
         js.push_str("var _oXHR=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){if(_b(u)){console.log('[Parikaram Shield] Blocked XHR:',u);this._blocked=true;return}return _oXHR.apply(this,arguments)};");
         js.push_str("var _osb=navigator.sendBeacon;navigator.sendBeacon=function(u,d){if(_b(u)){console.log('[Parikaram Shield] Blocked beacon:',u);return false}return _osb.call(navigator,u,d)};");
-        js.push_str(r#"document.querySelectorAll('[data-ad],[.adsbygoogle],ins.adsbygoogle,[class*="ad-"][class*="slot"],[id*="ad_"]').forEach(function(el){el.style.display='none';el.style.height='0';el.style.overflow='hidden'})}catch(e){}})();"#);
+        js.push_str(r#"document.querySelectorAll('[data-ad],ins.adsbygoogle,.adsbygoogle,[class*="ad-"][class*="slot"],[id*="ad_"],[id^="div-gpt-ad"],iframe[src*="doubleclick.net"],iframe[src*="googlesyndication.com"]').forEach(function(el){el.style.display='none';el.style.height='0';el.style.overflow='hidden'})}catch(e){}})();"#);
         js
     }
 

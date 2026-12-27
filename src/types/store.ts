@@ -72,6 +72,19 @@ export interface ShieldStatus {
   blocked_by_domain?: BlockedDomainCount[];
 }
 
+/** Live WebView2 download progress (src-tauri/src/browser.rs DownloadProgressPayload) */
+export interface DownloadProgressPayload {
+  phase: "started" | "progress" | "completed" | "interrupted";
+  fileName: string;
+  url: string;
+  savePath: string;
+  receivedBytes: number;
+  totalBytes: number;
+  progressPercent: number;
+  autoOpen: boolean;
+  timestampMs: number;
+}
+
 /** Download manager (src-tauri/src/store.rs DownloadRecord) */
 export type DownloadStatus = "in_progress" | "completed" | "failed";
 

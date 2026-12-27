@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Mutex;
-use tauri::{AppHandle, Manager};
+use tauri::AppHandle;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProfileRecord {
@@ -680,12 +680,9 @@ pub async fn switch_profile(
         }
         inner.active_profile_id = profile_id.clone();
     }
-    // Drop pending permission prompts from the previous profile context.
-    if let Some(perms) = app.try_state::<crate::permissions::PermissionState>() {
-        if let Ok(mut pending) = perms.0.lock() {
-            pending.clear();
-        }
-    }
+    // Drop pending permission prompts from the previous profile context and
+    // deny their waiting WebView2 events.
+    crate::permissions::clear_pending(&app);
     let (spaces_json, tabs_json) = store.load_workspace_snapshot()?;
 
     // Rebuild BrowserState from persisted data

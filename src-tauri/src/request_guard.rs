@@ -32,18 +32,35 @@ impl ShieldGate {
     }
 }
 
+/// True when a `Sec-Fetch-Dest` header marks an iframe / embedded document
+/// rather than a top-level page navigation. Ad networks serve most ads inside
+/// iframes, and WebView2 reports a subframe navigation with the DOCUMENT
+/// resource context, so the filter must see DOCUMENT requests - but only block
+/// them when this header proves they are subframes. A missing header keeps the
+/// request allowed so normal browsing is never broken.
+pub fn is_subframe_document_dest(dest: &str) -> bool {
+    matches!(
+        dest.trim().to_ascii_lowercase().as_str(),
+        "iframe" | "frame" | "fencedframe" | "embed" | "object"
+    )
+}
+
 /// Filters every request of a freshly created child webview, so even the first
 /// subresource of a page goes through the engine.
 #[cfg(windows)]
 pub fn install(app: &AppHandle, webview: &tauri::Webview, tab_id: &str) {
     use tauri::Emitter;
-    use webview2_com::{Microsoft::Web::WebView2::Win32::*, WebResourceRequestedEventHandler};
+    use webview2_com::{
+        take_pwstr, Microsoft::Web::WebView2::Win32::*, WebResourceRequestedEventHandler,
+    };
     use windows::core::{w, PWSTR};
 
-    /// Documents are navigations, which the tab's own navigation handler
-    /// already governs. Images, scripts, beacons and XHR/fetch calls are what
-    /// carry tracking, so those are the contexts that get filtered.
+    /// Top-level documents are navigations, which the tab's own navigation
+    /// handler governs. Subframe documents (ad iframes), images, scripts,
+    /// beacons and XHR/fetch calls carry ads and tracking, so those are the
+    /// contexts that get filtered.
     const FILTERED_CONTEXTS: &[COREWEBVIEW2_WEB_RESOURCE_CONTEXT] = &[
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT,
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT,
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE,
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET,
@@ -83,16 +100,28 @@ pub fn install(app: &AppHandle, webview: &tauri::Webview, tab_id: &str) {
                     // body stays on the UI thread that owns these objects.
                     let mut context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
                     args.ResourceContext(&mut context)?;
-                    if context == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT {
-                        return Ok(());
-                    }
 
                     let request = args.Request()?;
                     let mut raw = PWSTR::null();
                     request.Uri(&mut raw)?;
-                    let Ok(url) = raw.to_string() else {
-                        return Ok(());
-                    };
+                    let url = take_pwstr(raw);
+
+                    // Main-frame navigations stay with the tab's navigation
+                    // handler; only iframe / embedded documents are filtered.
+                    if context == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT {
+                        let mut dest = PWSTR::null();
+                        let destination = request
+                            .Headers()
+                            .ok()
+                            .and_then(|headers| {
+                                headers.GetHeader(w!("Sec-Fetch-Dest"), &mut dest).ok()
+                            })
+                            .map(|_| take_pwstr(dest))
+                            .unwrap_or_default();
+                        if !is_subframe_document_dest(&destination) {
+                            return Ok(());
+                        }
+                    }
 
                     // The page that owns the request, for the per-site toggle.
                     let source_url = sender
@@ -136,4 +165,22 @@ pub fn install(_app: &AppHandle, _webview: &tauri::Webview, _tab_id: &str) {
             "[shield] Native request-level blocking is only active on Windows; non-Windows builds rely on page-side shields."
         );
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_subframe_document_dest_detection() {
+        assert!(is_subframe_document_dest("iframe"));
+        assert!(is_subframe_document_dest(" IFrame "));
+        assert!(is_subframe_document_dest("frame"));
+        assert!(is_subframe_document_dest("embed"));
+        assert!(is_subframe_document_dest("object"));
+        // Top-level navigations and missing headers stay allowed.
+        assert!(!is_subframe_document_dest("document"));
+        assert!(!is_subframe_document_dest(""));
+        assert!(!is_subframe_document_dest("script"));
+    }
 }
