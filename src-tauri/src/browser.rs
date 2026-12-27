@@ -596,11 +596,26 @@ pub fn sanitize_profile_id(profile_id: &str) -> String {
     }
 }
 
-pub fn profiles_root(app: &AppHandle) -> std::path::PathBuf {
+#[derive(Debug)]
+pub struct ProfileStorageError(String);
+
+impl std::fmt::Display for ProfileStorageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Profile storage unavailable: {}", self.0)
+    }
+}
+
+impl std::error::Error for ProfileStorageError {}
+
+pub fn profiles_root(app: &AppHandle) -> Result<std::path::PathBuf, ProfileStorageError> {
     app.path()
         .app_data_dir()
-        .unwrap_or_else(|_| std::env::temp_dir().join("parikaram"))
-        .join(PROFILES_DIR)
+        .map(|path| path.join(PROFILES_DIR))
+        .map_err(|error| {
+            ProfileStorageError(format!(
+                "cannot resolve application data directory: {error}"
+            ))
+        })
 }
 
 /// Pure path resolution, kept free of the app handle so it can be tested.
@@ -608,18 +623,22 @@ pub fn profile_dir_in(root: &std::path::Path, profile_id: &str) -> std::path::Pa
     root.join(sanitize_profile_id(profile_id))
 }
 
-/// Creates the profile's storage folder on first use. Every child webview of the
-/// profile receives it as its `data_directory`, so cookies, localStorage and
-/// IndexedDB stay inside one profile and never leak into another.
+fn ensure_profile_dir_in(
+    root: &std::path::Path,
+    profile_id: &str,
+) -> Result<std::path::PathBuf, ProfileStorageError> {
+    let directory = profile_dir_in(root, profile_id);
+    std::fs::create_dir_all(&directory).map_err(|error| {
+        ProfileStorageError(format!("cannot create {}: {error}", directory.display()))
+    })?;
+    Ok(directory)
+}
+
 pub fn ensure_profile_data_dir(
     app: &AppHandle,
     profile_id: &str,
-) -> Result<std::path::PathBuf, String> {
-    let root = profiles_root(app);
-    std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-    let directory = profile_dir_in(&root, profile_id);
-    std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
-    Ok(directory)
+) -> Result<std::path::PathBuf, ProfileStorageError> {
+    ensure_profile_dir_in(&profiles_root(app)?, profile_id)
 }
 
 pub struct BrowserInner {
@@ -1224,7 +1243,10 @@ pub fn open_url_in_new_tab_from_webview(app: &AppHandle, url: String) {
         persist_workspace(&store, &state).ok();
     }
     let snap = state.snapshot();
-    sync_native_webviews(app, &snap);
+    if let Err(error) = sync_native_webviews(app, &snap) {
+        eprintln!("[new-tab] {error}");
+        return;
+    }
     // The React shell listens for this event to refresh its tab bar at once.
     let _ = app.emit("parikaram://tabs-updated", &snap);
 }
@@ -1419,7 +1441,9 @@ pub fn apply_fullscreen_state(app: &AppHandle, fullscreen: bool) {
     }
     let snap = state.snapshot();
     #[cfg(desktop)]
-    sync_native_webviews(app, &snap);
+    if let Err(error) = sync_native_webviews(app, &snap) {
+        eprintln!("[fullscreen] {error}");
+    }
     use tauri::Emitter;
     let _ = app.emit("parikaram://fullscreen-changed", fullscreen);
 }
@@ -2700,7 +2724,7 @@ fn install_download_tracking(app: &AppHandle, webview: &tauri::Webview) {
 fn install_download_tracking(_app: &AppHandle, _webview: &tauri::Webview) {}
 
 #[cfg(desktop)]
-pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
+pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) -> Result<(), String> {
     use tauri::webview::WebviewBuilder;
     use tauri::{LogicalPosition, LogicalSize, Rect, WebviewUrl};
 
@@ -2716,8 +2740,7 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
         snap.tabs.len()
     );
     let Some(window) = app.get_window("main") else {
-        eprintln!("[sync] no window main!");
-        return;
+        return Err("Cannot synchronize tabs: main window is unavailable".to_string());
     };
     // In native fullscreen the panes must cover the whole window from the
     // `0,0` origin, not the stored viewport which still carries the TopBar /
@@ -2743,17 +2766,17 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
 
     // Every webview of the active profile shares one data directory, so tabs see
     // each other's cookies, and no other profile can read them.
-    let profile_id = app
+    let store = app
         .try_state::<crate::store::StoreState>()
-        .map(|store| store.active_profile_id())
-        .unwrap_or_else(|| "default".to_string());
-    let profile_dir = match ensure_profile_data_dir(app, &profile_id) {
-        Ok(directory) => Some(directory),
-        Err(error) => {
-            eprintln!("Profile storage unavailable for {profile_id}: {error}");
-            None
-        }
-    };
+        .ok_or_else(|| "Cannot synchronize tabs: profile store is unavailable".to_string())?;
+    let profile_id = store
+        .0
+        .lock()
+        .map_err(|error| format!("Profile store lock failed: {error}"))?
+        .active_profile_id
+        .clone();
+    let profile_dir =
+        ensure_profile_data_dir(app, &profile_id).map_err(|error| error.to_string())?;
 
     // Build shield init script for child webviews
     let shield_script = crate::adblock::AdblockInner::build_shield_init_script(true);
@@ -2886,9 +2909,7 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
                             open_new_window_response(&handle, url, features)
                         }
                     });
-                if let Some(directory) = profile_dir.as_ref() {
-                    builder = builder.data_directory(directory.clone());
-                }
+                builder = builder.data_directory(profile_dir.clone());
                 match window.add_child(
                     builder,
                     LogicalPosition::new(primary_rect.x, primary_rect.y),
@@ -3019,9 +3040,7 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
                         }
                     });
                     // The split pane is isolated exactly like the primary one.
-                    if let Some(directory) = profile_dir.as_ref() {
-                        builder = builder.data_directory(directory.clone());
-                    }
+                    builder = builder.data_directory(profile_dir.clone());
                     match window.add_child(
                         builder,
                         LogicalPosition::new(rr.x, rr.y),
@@ -3072,10 +3091,13 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
             }
         }
     }
+    Ok(())
 }
 
 #[cfg(not(desktop))]
-fn sync_native_webviews(_app: &AppHandle, _snap: &BrowserSnapshot) {}
+fn sync_native_webviews(_app: &AppHandle, _snap: &BrowserSnapshot) -> Result<(), String> {
+    Ok(())
+}
 
 macro_rules! sync_and_snapshot {
     ($app:expr, $state:expr) => {{
@@ -3084,7 +3106,7 @@ macro_rules! sync_and_snapshot {
         // of the struct literal's statement.
         let snap = $state.snapshot();
         #[cfg(desktop)]
-        sync_native_webviews($app, &snap);
+        sync_native_webviews($app, &snap)?;
         serde_json::to_value(snap).map_err(|e| e.to_string())
     }};
 }
@@ -3900,6 +3922,16 @@ mod tests {
         assert!(!inner.tabs[0].is_sleeping);
         assert_eq!(inner.tabs[0].last_active_at, now);
         assert!(!inner.tabs[2].is_sleeping);
+    }
+
+    #[test]
+    fn profile_directory_creation_failure_returns_error_without_fallback() {
+        let root =
+            std::env::temp_dir().join(format!("parikaram-profile-test-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&root, b"not a directory").expect("create test fixture");
+        let result = ensure_profile_dir_in(&root, "work");
+        assert!(result.is_err());
+        std::fs::remove_file(&root).expect("remove test fixture");
     }
 
     #[test]

@@ -665,6 +665,9 @@ pub async fn switch_profile(
     browser: tauri::State<'_, crate::browser::BrowserState>,
     profile_id: String,
 ) -> Result<serde_json::Value, String> {
+    // Verify isolation before mutating the selected profile or closing existing tabs.
+    crate::browser::ensure_profile_data_dir(&app, &profile_id)
+        .map_err(|error| error.to_string())?;
     {
         let mut inner = store.0.lock().map_err(|e| e.to_string())?;
         let exists: i64 = inner
@@ -774,7 +777,7 @@ pub async fn switch_profile(
     let snap = browser.snapshot();
 
     #[cfg(desktop)]
-    crate::browser::sync_native_webviews(&app, &snap);
+    crate::browser::sync_native_webviews(&app, &snap)?;
 
     serde_json::to_value(snap).map_err(|e| e.to_string())
 }
@@ -1212,9 +1215,20 @@ pub async fn upsert_canvas_node(
     let now = chrono_utc_ms();
     {
         let inner = state.0.lock().map_err(|e| e.to_string())?;
+        let belongs_to_other_profile: bool = inner
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM canvas_nodes WHERE id=?1 AND profile_id<>?2)",
+                rusqlite::params![&node.id, &inner.active_profile_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if belongs_to_other_profile {
+            return Err("Canvas node belongs to another profile".into());
+        }
         inner.conn.execute(
             "INSERT OR REPLACE INTO canvas_nodes (id, profile_id, space_id, kind, title, content, url, x, y, width, height, updated_at)          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-            rusqlite::params![&node.id, &node.profile_id, &node.space_id, &node.kind, &node.title,
+            rusqlite::params![&node.id, &inner.active_profile_id, &node.space_id, &node.kind, &node.title,
                 &node.content, &node.url, node.x, node.y, node.width, node.height, now],
         ).map_err(|e| e.to_string())?;
     }
@@ -1232,15 +1246,15 @@ pub async fn delete_canvas_node(
         inner
             .conn
             .execute(
-                "DELETE FROM canvas_edges WHERE source_id=?1 OR target_id=?1",
-                rusqlite::params![&id],
+                "DELETE FROM canvas_edges WHERE (source_id=?1 OR target_id=?1) AND profile_id=?2 AND space_id=?3",
+                rusqlite::params![&id, &inner.active_profile_id, &space_id],
             )
             .map_err(|e| e.to_string())?;
         inner
             .conn
             .execute(
-                "DELETE FROM canvas_nodes WHERE id=?1 AND space_id=?2",
-                rusqlite::params![&id, &space_id],
+                "DELETE FROM canvas_nodes WHERE id=?1 AND space_id=?2 AND profile_id=?3",
+                rusqlite::params![&id, &space_id, &inner.active_profile_id],
             )
             .map_err(|e| e.to_string())?;
     }
@@ -1280,9 +1294,20 @@ pub async fn upsert_canvas_edge(
     let space_id = edge.space_id.clone();
     {
         let inner = state.0.lock().map_err(|e| e.to_string())?;
+        let belongs_to_other_profile: bool = inner
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM canvas_edges WHERE id=?1 AND profile_id<>?2)",
+                rusqlite::params![&edge.id, &inner.active_profile_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if belongs_to_other_profile {
+            return Err("Canvas edge belongs to another profile".into());
+        }
         inner.conn.execute(
             "INSERT OR REPLACE INTO canvas_edges (id, profile_id, space_id, source_id, target_id, label)          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            rusqlite::params![&edge.id, &edge.profile_id, &edge.space_id, &edge.source_id, &edge.target_id, &edge.label],
+            rusqlite::params![&edge.id, &inner.active_profile_id, &edge.space_id, &edge.source_id, &edge.target_id, &edge.label],
         ).map_err(|e| e.to_string())?;
     }
     list_canvas_edges(state, space_id).await
@@ -1299,8 +1324,8 @@ pub async fn delete_canvas_edge(
         inner
             .conn
             .execute(
-                "DELETE FROM canvas_edges WHERE id=?1 AND space_id=?2",
-                rusqlite::params![&id, &space_id],
+                "DELETE FROM canvas_edges WHERE id=?1 AND space_id=?2 AND profile_id=?3",
+                rusqlite::params![&id, &space_id, &inner.active_profile_id],
             )
             .map_err(|e| e.to_string())?;
     }
