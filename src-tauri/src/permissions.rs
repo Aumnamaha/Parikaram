@@ -155,10 +155,10 @@ fn evaluate_request(app: &AppHandle, tab_id: &str, kind: PermissionKind) -> Requ
         Some(open) => (open.clone(), false),
         None => {
             if pending.len() >= MAX_PENDING_REQUESTS {
-                let old = pending.remove(0);
+                let _old = pending.remove(0);
                 #[cfg(windows)]
                 {
-                    evicted = Some(old.request_id);
+                    evicted = Some(_old.request_id);
                 }
             }
             let fresh = PermissionRequest {

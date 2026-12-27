@@ -471,9 +471,9 @@ fn open_new_window_response(
     if should_open_popup_window(url.as_str(), has_explicit_features) {
         // Claim the direct handler's pending request so its watchdog stays
         // quiet, and keep exactly one owner for this popup event.
-        if let Some(popup_id) = claim_pending_popup(url.as_str()) {
+        if let Some(_popup_id) = claim_pending_popup(url.as_str()) {
             #[cfg(windows)]
-            drop_pending_popup_args(popup_id);
+            drop_pending_popup_args(_popup_id);
         }
         let profile_id = app
             .try_state::<crate::store::StoreState>()
