@@ -1,3 +1,4 @@
+import { isGoogleWorkspaceUrl, getGoogleAccountSlot, rewriteGoogleAccountSlotUrl, buildGoogleAuthContinueUrl } from "../lib/google-accounts";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -88,90 +89,6 @@ const TRAFFIC_LIGHTS: { action: "minimize" | "maximize" | "close"; label: string
   { action: "close", label: "Close window", color: "#fb7185" },
 ];
 
-/** Google Workspace / Google web apps that expose the One-Bar multi-account
- * switcher. On these hosts the TopBar renders a native "Accounts" pill that
- * performs YouTube-style SAME-TAB account switching (`/u/<n>/` path rewrite),
- * because Gmail/Drive embed the switcher in a hardened cross-origin
- * `ogs.google.com` iframe whose sandbox strips popups and top-navigation. */
-const GOOGLE_WORKSPACE_HOSTS = [
-  "mail.google.com",
-  "drive.google.com",
-  "docs.google.com",
-  "sheets.google.com",
-  "slides.google.com",
-  "calendar.google.com",
-  "keep.google.com",
-  "meet.google.com",
-  "photos.google.com",
-];
-
-export function isGoogleWorkspaceUrl(url: string): boolean {
-  try {
-    const parsed = new URL(url);
-    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return false;
-    return GOOGLE_WORKSPACE_HOSTS.includes(parsed.hostname.toLowerCase());
-  } catch {
-    return false;
-  }
-}
-
-/** Current Google multi-login slot (`/u/<n>/`), defaulting to 0. */
-export function getGoogleAccountSlot(url: string): number {
-  const match = url.match(/\/u\/(\d+)/);
-  return match ? Number(match[1]) : 0;
-}
-
-/** Mirrors Rust `rewrite_google_account_slot_url`: rewrites `/u/<n>` to
- * `/u/<slot>`, or inserts `/u/<slot>/` after the app segment when the URL
- * has no slot yet. Only http(s) *.google.com URLs are accepted. */
-export function rewriteGoogleAccountSlotUrl(url: string, slot: number): string | null {
-  if (!Number.isInteger(slot) || slot < 0 || slot > 9) return null;
-  let parsed: URL;
-  try {
-    parsed = new URL(url);
-  } catch {
-    return null;
-  }
-  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
-  const host = parsed.hostname.toLowerCase();
-  if (host !== "google.com" && !host.endsWith(".google.com")) return null;
-  const trailing = parsed.pathname.endsWith("/");
-  let segments = parsed.pathname.split("/").filter((segment) => segment.length > 0);
-  let replaced = false;
-  for (let i = 0; i < segments.length - 1; i++) {
-    if (segments[i] === "u" && /^\d+$/.test(segments[i + 1])) {
-      segments[i + 1] = String(slot);
-      replaced = true;
-      break;
-    }
-  }
-  if (!replaced) {
-    const knownAppSegments = [
-      "mail", "drive", "docs", "sheets", "slides", "calendar", "keep", "meet", "photos",
-    ];
-    const prefix = host === "mail.google.com" ? "mail" : host === "drive.google.com" ? "drive" : "";
-    const first = segments[0] ?? "";
-    const app = knownAppSegments.includes(first) ? first : prefix;
-    const inserted: string[] = [];
-    if (app) inserted.push(app);
-    inserted.push("u", String(slot));
-    segments = [...inserted, ...segments];
-  }
-  let newPath = "/" + segments.join("/");
-  if (trailing && !newPath.endsWith("/")) newPath += "/";
-  parsed.pathname = newPath;
-  return parsed.toString();
-}
-
-/** Builds Google's same-tab multi-account URLs - the exact `continue=`
- * round-trip YouTube uses when adding or re-authenticating an account. */
-export function buildGoogleAuthContinueUrl(
-  kind: "AddSession" | "AccountChooser",
-  url: string,
-): string {
-  return `https://accounts.google.com/${kind}?continue=${encodeURIComponent(url)}`;
-}
-
 export function TopBar({
   snap,
   onRefresh,
@@ -214,7 +131,8 @@ export function TopBar({
   const [splitOpen, setSplitOpen] = useState(false);
   // WebView2 native CanGoBack/CanGoForward for the active tab (SPA-aware on
   // YouTube/Shorts); `null` fields mean "unknown" and keep buttons enabled.
-  const [historyState, setHistoryState] = useState<HistoryState | null>(null);
+  const [history, setHistory] = useState<{ tabId: string; value: HistoryState } | null>(null);
+  const historyState = history && history.tabId === snap?.active_tab_id ? history.value : null;
   const activeDownloads = downloads.filter((download) => download.status === "in_progress").length;
   // Live native DownloadOperation progress drives the button ring; the
   // completed phase keeps a brief green bounce before App clears it.
@@ -340,6 +258,20 @@ export function TopBar({
     };
   };
 
+  const [anchors, setAnchors] = useState<Record<string, { top: number; right: number }>>({});
+  useEffect(() => {
+    const frame = window.requestAnimationFrame(() => {
+      setAnchors({
+        accounts: anchorFor(accountsBtnRef.current),
+        shield: anchorFor(shieldBtnRef.current),
+        split: anchorFor(splitBtnRef.current),
+        downloads: anchorFor(downloadsBtnRef.current),
+        extensions: anchorFor(extensionsBtnRef.current),
+      });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [accountsOpen, shieldOpen, splitOpen, downloadsOpen, extensionsOpen]);
+
   const panelStyle = (anchor: { top: number; right: number }): React.CSSProperties => ({
     position: "fixed",
     top: anchor.top,
@@ -387,28 +319,29 @@ export function TopBar({
   // WebView2 `HistoryChanged` event (fires for `pushState` entries too).
   useEffect(() => {
     const tabId = snap?.active_tab_id;
-    if (!tabId || !HAS_TAURI) {
-      setHistoryState(null);
-      return;
-    }
+    if (!tabId || !HAS_TAURI) return;
     let cancelled = false;
     invoke<HistoryState>("get_history_state", { tabId })
       .then((state) => {
-        if (!cancelled) setHistoryState(state);
+        if (!cancelled) setHistory({ tabId, value: state });
       })
-      .catch(() => setHistoryState(null));
+      .catch((error) => {
+        console.error("Failed to read navigation history:", error);
+        if (!cancelled) setHistory(null);
+      });
     let unlistenFn: (() => void) | undefined;
     listen<HistoryChangedPayload>("parikaram://history-changed", (event) => {
       if (event.payload.tabId !== tabId) return;
-      setHistoryState({
+      setHistory({ tabId, value: {
         canGoBack: event.payload.canGoBack,
         canGoForward: event.payload.canGoForward,
-      });
+      } });
     })
       .then((fn) => {
-        unlistenFn = fn;
+        if (cancelled) fn();
+        else unlistenFn = fn;
       })
-      .catch(() => undefined);
+      .catch((error) => console.error("Failed to watch navigation history:", error));
     return () => {
       cancelled = true;
       unlistenFn?.();
@@ -559,7 +492,7 @@ export function TopBar({
             ref={accountsPanelRef}
             role="menu"
             aria-label="Google accounts"
-            style={panelStyle(anchorFor(accountsBtnRef.current))}
+            style={panelStyle(anchors.accounts ?? { top: 48, right: 12 })}
             className="glass animate-rise edge-light w-72 bg-[var(--glass-strong)] p-1.5"
           >
             <div className="flex items-center justify-between border-b border-[var(--stroke-soft)] px-2 py-1.5">
@@ -651,7 +584,7 @@ export function TopBar({
             ref={shieldPanelRef}
             role="dialog"
             aria-label="Shields"
-            style={panelStyle(anchorFor(shieldBtnRef.current))}
+            style={panelStyle(anchors.shield ?? { top: 48, right: 12 })}
             className="glass animate-rise edge-light w-80 bg-[var(--glass-strong)]"
           >
             <div className="flex items-center justify-between border-b border-[var(--stroke-soft)] px-3.5 py-2.5">
@@ -771,7 +704,7 @@ export function TopBar({
               ref={splitPanelRef}
               role="menu"
               aria-label="Split layout"
-              style={panelStyle(anchorFor(splitBtnRef.current))}
+              style={panelStyle(anchors.split ?? { top: 48, right: 12 })}
               className="glass animate-rise edge-light w-44 bg-[var(--glass-strong)] p-1"
             >
               {snap?.split_tab_id ? (
@@ -925,7 +858,7 @@ export function TopBar({
               downloads={downloads}
               onRefresh={() => onDownloadsRefresh?.()}
               progress={liveDownload}
-              anchorStyle={panelStyle(anchorFor(downloadsBtnRef.current))}
+              anchorStyle={panelStyle(anchors.downloads ?? { top: 48, right: 12 })}
             />
           )}
         </span>
@@ -959,7 +892,7 @@ export function TopBar({
             ref={extensionsPanelRef}
             role="dialog"
             aria-label="Extensions"
-            style={panelStyle(anchorFor(extensionsBtnRef.current))}
+            style={panelStyle(anchors.extensions ?? { top: 48, right: 12 })}
             className="glass animate-rise w-64 bg-[var(--glass-strong)] p-3.5"
           >
             <div className="flex items-center justify-between">

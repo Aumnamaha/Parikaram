@@ -13,6 +13,7 @@ import { ViewportHost } from "./components/ViewportHost";
 import { BookmarksBar } from "./components/BookmarksBar";
 import { WorkspaceDrawer } from "./components/WorkspaceDrawer";
 import { AiSidebar } from "./components/AiSidebar";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { WorkCanvas } from "./components/WorkCanvas";
 import { START_URL, isStartUrl } from "./lib/start-page";
 import { applyTheme, auraForSpace, readStoredTheme, type ThemeId } from "./lib/theme";
@@ -214,7 +215,7 @@ function App() {
     // auto-open the Download Manager popover (overlayHidden hides the
     // webviews behind it); started/completed carry `autoOpen: true`.
     const timers: number[] = [];
-    void Promise.all([
+    const registrations = [
       listen("download:started", () => void refreshDownloads()),
       listen("download:finished", () => void refreshDownloads()),
       listen<DownloadProgressPayload>("parikaram://download-updated", (event) => {
@@ -237,12 +238,13 @@ function App() {
           );
         }
       }),
-    ])
-      .then((handles) => {
-        if (disposed) handles.forEach((off) => off());
-        else unlisteners.push(...handles);
-      })
-      .catch((e) => console.error("Failed to watch downloads:", e));
+    ];
+    for (const registration of registrations) {
+      void registration.then((off) => {
+        if (disposed) off();
+        else unlisteners.push(off);
+      }).catch((error) => console.error("Failed to watch downloads:", error));
+    }
     return () => {
       disposed = true;
       timers.forEach((timer) => window.clearTimeout(timer));
@@ -260,7 +262,7 @@ function App() {
     void listen("parikaram://tabs-updated", () => void refreshTabs()).then((off) => {
       if (disposed) off();
       else unlisten = off;
-    });
+    }).catch((error) => console.error("Failed to watch tab updates:", error));
     return () => {
       disposed = true;
       unlisten?.();
@@ -285,7 +287,7 @@ function App() {
     }).then((off) => {
       if (disposed) off();
       else unlisten = off;
-    });
+    }).catch((error) => console.error("Failed to watch fullscreen changes:", error));
     return () => {
       disposed = true;
       unlisten?.();
@@ -804,7 +806,9 @@ function App() {
                   )}
 
                   {aiSidebarOpen && (
-                    <AiSidebar snap={snap} onClose={() => setAiSidebarOpen(false)} onRefresh={refreshTabs} />
+                    <ErrorBoundary name="Neural panel" onClose={() => setAiSidebarOpen(false)}>
+                      <AiSidebar snap={snap} onClose={() => setAiSidebarOpen(false)} onRefresh={refreshTabs} />
+                    </ErrorBoundary>
                   )}
                 </>
               )}

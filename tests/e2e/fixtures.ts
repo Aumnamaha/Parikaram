@@ -1,4 +1,4 @@
-﻿import { test as base, expect } from "@playwright/test";
+import { test as base, expect } from "@playwright/test";
 
 type TauriMockOptions = {
   failCommands?: Record<string, string>;
@@ -46,10 +46,9 @@ function mockTauriScript(options: TauriMockOptions) {
 
   const profiles = [{ id: "default", name: "Default", accent_color: "#6366f1", created_at: now }];
   const state = { snapshot, profiles, bookmarks: [], downloads, shield, failCommands };
-  (window as any).__PARIKARAM_TEST_STATE__ = state;
+  (window as unknown as { __PARIKARAM_TEST_STATE__: typeof state }).__PARIKARAM_TEST_STATE__ = state;
 
-  const listeners = new Map<string, Set<(event: { payload: unknown }) => void>>();
-  (window as any).__TAURI_INTERNALS__ = {
+  (window as unknown as { __TAURI_INTERNALS__: unknown }).__TAURI_INTERNALS__ = {
     metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main", windowLabel: "main" } },
     invoke: async (cmd: string, args: Record<string, unknown> = {}) => {
       if (state.failCommands[cmd]) throw new Error(state.failCommands[cmd]);
@@ -80,7 +79,7 @@ function mockTauriScript(options: TauriMockOptions) {
           return null;
         case "create_tab": {
           const id = `tab-${Math.random().toString(16).slice(2)}`;
-          state.snapshot.tabs.forEach((t: any) => (t.is_active = false));
+          state.snapshot.tabs.forEach((t) => (t.is_active = false));
           state.snapshot.tabs.push({
             id,
             space_id: state.snapshot.active_space_id,
@@ -96,7 +95,7 @@ function mockTauriScript(options: TauriMockOptions) {
           return state.snapshot;
         }
         case "navigate_tab": {
-          const tab = state.snapshot.tabs.find((t: any) => t.id === args.tabId);
+          const tab = state.snapshot.tabs.find((t) => t.id === args.tabId);
           if (tab) { tab.url = String(args.input ?? tab.url); tab.title = String(args.input ?? tab.title); }
           return state.snapshot;
         }
@@ -123,18 +122,18 @@ function mockTauriScript(options: TauriMockOptions) {
           return null;
       }
     },
-    transformCallback: (_cb: any) => Math.floor(Math.random() * 100000),
+    transformCallback: () => Math.floor(Math.random() * 100000),
     convertFileSrc: (path: string) => `asset://localhost/${encodeURIComponent(path)}`,
   };
 
-  (window as any).__TAURI_EVENT_PLUGIN_INTERNALS__ = {
-    unregisterListener: (_event: string, _id: number) => {},
+  (window as unknown as { __TAURI_EVENT_PLUGIN_INTERNALS__: unknown }).__TAURI_EVENT_PLUGIN_INTERNALS__ = {
+    unregisterListener: () => {},
   };
 }
 
 export const test = base.extend<{ tauriMockOptions: TauriMockOptions }>({
   tauriMockOptions: [{}, { option: true }],
-  page: async ({ page, tauriMockOptions }, use) => {
+  page: async ({ page, tauriMockOptions }, runFixture) => {
     const consoleErrors: string[] = [];
     const pageErrors: string[] = [];
     const requestFailures: string[] = [];
@@ -150,7 +149,7 @@ export const test = base.extend<{ tauriMockOptions: TauriMockOptions }>({
     });
 
     await page.addInitScript(mockTauriScript, tauriMockOptions);
-    await use(page);
+    await runFixture(page);
 
     expect(pageErrors, `Unhandled page errors:\n${pageErrors.join("\n")}`).toEqual([]);
     expect(consoleErrors, `Console errors/warnings:\n${consoleErrors.join("\n")}`).toEqual([]);
