@@ -29,9 +29,9 @@ export function getGoogleAccountSlot(url: string): number {
   return match ? Number(match[1]) : 0;
 }
 
-/** Mirrors Rust `rewrite_google_account_slot_url`: rewrites `/u/<n>` to
- * `/u/<slot>`, or inserts `/u/<slot>/` after the app segment when the URL has
- * no slot yet. Only http(s) *.google.com URLs are accepted. */
+/** Rewrites `/u/<n>` to `/u/<slot>`, or inserts `/u/<slot>/` after the app
+ * segment when the URL has no slot yet. Only http(s) *.google.com URLs are
+ * accepted. */
 export function rewriteGoogleAccountSlotUrl(url: string, slot: number): string | null {
   if (!Number.isInteger(slot) || slot < 0 || slot > 9) return null;
   let parsed: URL;

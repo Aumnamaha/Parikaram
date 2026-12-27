@@ -208,11 +208,9 @@ pub fn is_openable_tab_url(url: &str) -> bool {
 }
 
 /// Auth/sign-in popup hosts (Google account chooser, One-Bar switcher,
-/// OAuth flows). Parikaram never detaches these into native popups: child
-/// webviews have no browser popup shell, so `NewWindowResponse::Allow`
-/// would orphan the flow. The predicate now drives diagnostics and the
-/// iframe-escape policy only - every such URL is routed to a visible
-/// foreground tab sharing the profile cookie jar (see `decide_new_window`).
+/// OAuth flows). Parikaram keeps these as visible foreground tabs sharing the
+/// profile cookie jar. GitHub OAuth popups are the exception and stay real
+/// popup windows (see `should_open_popup_window`).
 fn is_auth_popup_url(url: &tauri::Url) -> bool {
     let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
     let path = url.path().to_ascii_lowercase();
@@ -259,74 +257,6 @@ fn is_google_auth_frame_escape_url(url: &str) -> bool {
     ]
     .iter()
     .any(|prefix| path.starts_with(prefix))
-}
-
-/// Rewrites the Google multi-login slot segment (`/u/<n>/`) of `url` to
-/// `slot`, inserting `/u/<slot>/` after the app segment when the URL has no
-/// slot yet - the same same-tab account switch YouTube performs via its
-/// top-level `/u/<n>/` links. Only http(s) `*.google.com` URLs are accepted;
-/// everything else (including out-of-range slots) is rejected.
-pub fn rewrite_google_account_slot_url(url: &str, slot: usize) -> Option<String> {
-    if slot > 9 {
-        return None;
-    }
-    let mut parsed = tauri::Url::parse(url).ok()?;
-    if parsed.scheme() != "http" && parsed.scheme() != "https" {
-        return None;
-    }
-    let host = parsed.host_str()?.to_ascii_lowercase();
-    if host != "google.com" && !host.ends_with(".google.com") {
-        return None;
-    }
-    let path = parsed.path();
-    let trailing = path.ends_with('/');
-    let mut segments: Vec<String> = path
-        .split('/')
-        .filter(|segment| !segment.is_empty())
-        .map(str::to_string)
-        .collect();
-    let mut replaced = false;
-    for i in 0..segments.len().saturating_sub(1) {
-        if segments[i] == "u"
-            && !segments[i + 1].is_empty()
-            && segments[i + 1].chars().all(|c| c.is_ascii_digit())
-        {
-            segments[i + 1] = slot.to_string();
-            replaced = true;
-            break;
-        }
-    }
-    if !replaced {
-        const KNOWN_APP_SEGMENTS: [&str; 9] = [
-            "mail", "drive", "docs", "sheets", "slides", "calendar", "keep", "meet", "photos",
-        ];
-        let prefix = if host == "mail.google.com" {
-            "mail"
-        } else if host == "drive.google.com" {
-            "drive"
-        } else {
-            ""
-        };
-        let app = segments
-            .first()
-            .filter(|first| KNOWN_APP_SEGMENTS.contains(&first.as_str()))
-            .cloned()
-            .unwrap_or_else(|| prefix.to_string());
-        let mut inserted: Vec<String> = Vec::new();
-        if !app.is_empty() {
-            inserted.push(app);
-        }
-        inserted.push("u".to_string());
-        inserted.push(slot.to_string());
-        inserted.extend(segments);
-        segments = inserted;
-    }
-    let mut new_path = format!("/{}", segments.join("/"));
-    if trailing && !new_path.ends_with('/') {
-        new_path.push('/');
-    }
-    parsed.set_path(&new_path);
-    Some(parsed.as_str().to_string())
 }
 
 /// Pure routing policy behind both `.on_new_window` closures. WebView2
@@ -392,11 +322,9 @@ fn should_open_popup_window(url: &str, has_explicit_features: bool) -> bool {
 /// A watchdog removes it after [`POPUP_HANDOFF_TIMEOUT`] and opens a tab if
 /// wry never claimed it, so a dropped event is never a silent failure.
 #[cfg(desktop)]
-#[derive(Clone)]
 struct PendingPopup {
     id: u64,
     url: String,
-    at: std::time::Instant,
 }
 
 #[cfg(desktop)]
@@ -411,8 +339,6 @@ static POPUP_REQUEST_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 const POPUP_HANDOFF_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
 #[cfg(desktop)]
 const POPUP_FALLBACK_WINDOW: std::time::Duration = std::time::Duration::from_millis(5000);
-#[cfg(desktop)]
-const POPUP_PENDING_RETENTION: std::time::Duration = std::time::Duration::from_secs(30);
 
 // The WebView2 event args for popups still waiting for wry's deferred
 // callback. Kept in UI-thread local storage because COM interfaces are not
@@ -435,13 +361,10 @@ fn drop_pending_popup_args(id: u64) {
 #[cfg(desktop)]
 fn register_pending_popup(url: &str) -> u64 {
     let id = POPUP_REQUEST_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let now = std::time::Instant::now();
     if let Ok(mut list) = PENDING_POPUPS.lock() {
-        list.retain(|entry| now.saturating_duration_since(entry.at) < POPUP_PENDING_RETENTION);
         list.push(PendingPopup {
             id,
             url: url.to_string(),
-            at: now,
         });
     }
     id
@@ -452,10 +375,7 @@ fn register_pending_popup(url: &str) -> u64 {
 #[cfg(desktop)]
 fn claim_pending_popup(url: &str) -> Option<u64> {
     let mut list = PENDING_POPUPS.lock().ok()?;
-    let now = std::time::Instant::now();
-    let index = list.iter().position(|entry| {
-        entry.url == url && now.saturating_duration_since(entry.at) < POPUP_PENDING_RETENTION
-    })?;
+    let index = list.iter().position(|entry| entry.url == url)?;
     Some(list.remove(index).id)
 }
 
@@ -506,8 +426,7 @@ const POPUP_CLOSE_SCHEME: &str = "parikaram-popup-close";
 /// blank. Send a private-scheme navigation instead; the popup's navigation
 /// handler closes the whole window, which GitHub OAuth completion relies on.
 #[cfg(desktop)]
-fn popup_close_script() -> &'static str {
-    r#"(function () {
+const POPUP_CLOSE_SCRIPT: &str = r#"(function () {
   var nativeClose = window.close ? window.close.bind(window) : null;
   window.close = function () {
     try {
@@ -516,8 +435,7 @@ fn popup_close_script() -> &'static str {
     } catch (_) {}
     if (nativeClose) nativeClose();
   };
-})();"#
-}
+})();"#;
 
 /// Opens the tab fallback once for a popup URL whose window could not be
 /// created (or whose handoff to wry timed out).
@@ -543,9 +461,6 @@ fn open_new_window_response(
 ) -> tauri::webview::NewWindowResponse<tauri::Wry> {
     use tauri::webview::NewWindowResponse;
 
-    if is_auth_popup_url(&url) {
-        eprintln!("[auth] handling auth popup: {url}");
-    }
     // The watchdog already opened a tab fallback for this request; do not
     // open a second window if wry's callback arrives late.
     if take_popup_fallback(url.as_str()) {
@@ -575,7 +490,7 @@ fn open_new_window_response(
         let mut builder =
             tauri::WebviewWindowBuilder::new(app, &label, tauri::WebviewUrl::External(url.clone()))
                 .title(title)
-                .initialization_script(popup_close_script())
+                .initialization_script(POPUP_CLOSE_SCRIPT)
                 .on_navigation(move |navigation_url| {
                     if navigation_url.scheme() == POPUP_CLOSE_SCHEME {
                         let app = close_app.clone();
@@ -596,9 +511,7 @@ fn open_new_window_response(
                 .window_features(features);
         // Some sites pass a tiny or zero popup size; fall back to a usable
         // window so the OAuth page is never invisible.
-        if !has_explicit_features
-            || popup_size.is_none_or(|size| size.width < 200.0 || size.height < 200.0)
-        {
+        if popup_size.is_none_or(|size| size.width < 200.0 || size.height < 200.0) {
             builder = builder.inner_size(520.0, 720.0);
         }
         if let Ok(directory) = ensure_profile_data_dir(app, &profile_id) {
@@ -4578,55 +4491,6 @@ mod tests {
                 "must reject: {payload}"
             );
         }
-    }
-
-    #[test]
-    fn test_rewrite_google_account_slot_url() {
-        // An existing /u/<n> slot is replaced in place (YouTube-style
-        // instant same-tab switch), preserving path, query and fragment.
-        assert_eq!(
-            rewrite_google_account_slot_url("https://mail.google.com/mail/u/0/#inbox", 1)
-                .as_deref(),
-            Some("https://mail.google.com/mail/u/1/#inbox")
-        );
-        assert_eq!(
-            rewrite_google_account_slot_url("https://drive.google.com/drive/u/0/my-drive", 2)
-                .as_deref(),
-            Some("https://drive.google.com/drive/u/2/my-drive")
-        );
-        // With no slot in the path yet, /u/<slot>/ is inserted cleanly after
-        // the app segment (mail/drive get their app prefix, others get /u/<n>/).
-        assert_eq!(
-            rewrite_google_account_slot_url("https://mail.google.com/", 3).as_deref(),
-            Some("https://mail.google.com/mail/u/3/")
-        );
-        assert_eq!(
-            rewrite_google_account_slot_url("https://drive.google.com/", 0).as_deref(),
-            Some("https://drive.google.com/drive/u/0/")
-        );
-        assert_eq!(
-            rewrite_google_account_slot_url("https://calendar.google.com/", 0).as_deref(),
-            Some("https://calendar.google.com/u/0/")
-        );
-        // Query strings survive the rewrite.
-        assert_eq!(
-            rewrite_google_account_slot_url("https://mail.google.com/mail/u/0/?hl=en", 2)
-                .as_deref(),
-            Some("https://mail.google.com/mail/u/2/?hl=en")
-        );
-        // Non-Google hosts, non-http(s) schemes and out-of-range slots reject.
-        assert_eq!(
-            rewrite_google_account_slot_url("https://example.com/mail/u/0/", 1),
-            None
-        );
-        assert_eq!(
-            rewrite_google_account_slot_url("javascript:alert(1)", 1),
-            None
-        );
-        assert_eq!(
-            rewrite_google_account_slot_url("https://mail.google.com/mail/u/0/", 10),
-            None
-        );
     }
 
     #[test]

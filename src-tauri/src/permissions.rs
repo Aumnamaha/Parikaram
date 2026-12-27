@@ -40,18 +40,10 @@ pub struct PermissionRequest {
 /// Pending Allow/Block prompts plus in-memory grants for the running session.
 /// A session grant lets a page use a permission straight after the user clicks
 /// Allow (even with "Remember" unchecked) without asking again.
+#[derive(Default)]
 pub struct PermissionState {
     pub pending: Mutex<Vec<PermissionRequest>>,
     pub session_grants: Mutex<HashSet<(String, String, String)>>,
-}
-
-impl Default for PermissionState {
-    fn default() -> Self {
-        Self {
-            pending: Mutex::new(Vec::new()),
-            session_grants: Mutex::new(HashSet::new()),
-        }
-    }
 }
 
 /// The WebView2 event args held open for one pending prompt. COM interfaces
@@ -199,22 +191,6 @@ fn emit_permission_request(app: &AppHandle, request: &PermissionRequest) {
     }
 }
 
-/// Answers one Tauri permission hook call on platforms without deferred
-/// WebView2 events.
-#[cfg(not(windows))]
-pub fn handle_request(app: &AppHandle, tab_id: &str, kind: PermissionKind) -> PermissionResponse {
-    match evaluate_request(app, tab_id, kind) {
-        RequestAnswer::Allow => PermissionResponse::Allow,
-        RequestAnswer::Deny => PermissionResponse::Deny,
-        RequestAnswer::Prompt { request, is_new } => {
-            if is_new {
-                emit_permission_request(app, &request);
-            }
-            PermissionResponse::Deny
-        }
-    }
-}
-
 /// Entry point for Tauri's synchronous `on_permission_request` hook. On
 /// Windows the real work is done by the deferred WebView2 handler installed
 /// with `install_permission_handler`, so this hook must leave the event alone
@@ -231,7 +207,16 @@ pub fn tauri_permission_hook(
     }
     #[cfg(not(windows))]
     {
-        handle_request(app, tab_id, kind)
+        match evaluate_request(app, tab_id, kind) {
+            RequestAnswer::Allow => PermissionResponse::Allow,
+            RequestAnswer::Deny => PermissionResponse::Deny,
+            RequestAnswer::Prompt { request, is_new } => {
+                if is_new {
+                    emit_permission_request(app, &request);
+                }
+                PermissionResponse::Deny
+            }
+        }
     }
 }
 
@@ -348,13 +333,8 @@ fn answer_deferred_permission(app: &AppHandle, request_id: &str, allow: bool) ->
         .unwrap_or(false)
 }
 
-#[cfg(windows)]
-fn answer_deferred_permission_any(app: &AppHandle, request_id: &str, allow: bool) -> bool {
-    answer_deferred_permission(app, request_id, allow)
-}
-
 #[cfg(not(windows))]
-fn answer_deferred_permission_any(_app: &AppHandle, _request_id: &str, _allow: bool) -> bool {
+fn answer_deferred_permission(_app: &AppHandle, _request_id: &str, _allow: bool) -> bool {
     false
 }
 
@@ -508,7 +488,7 @@ pub async fn respond_to_permission(
     // Answering it directly lets getUserMedia / geolocation continue without a
     // page reload, so a live call is never interrupted.
     let answered_directly =
-        answer_deferred_permission_any(&app, &request.request_id, decision == "allow");
+        answer_deferred_permission(&app, &request.request_id, decision == "allow");
 
     if decision == "allow" && !answered_directly {
         // Fallback for platforms whose permission hook is synchronous: the
