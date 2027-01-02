@@ -38,6 +38,7 @@ import {
   rewriteGoogleAccountSlotUrl,
 } from "../lib/googleAccounts";
 import { isStartUrl } from "../lib/start-page";
+import { resolveOmniboxInput, type SearchEngineId } from "../lib/settings";
 import { formatShortcut } from "../utils/shortcuts";
 import { ShortcutBadge } from "./ShortcutBadge";
 import { AboutModal, ParikaramLogo } from "./ParikaramLogo";
@@ -77,6 +78,8 @@ interface TopBarProps {
   /** Native Google account-switcher popover (same-tab /u/<n>/ switching). */
   accountsOpen?: boolean;
   onAccountsPopoverToggle?: (open: boolean) => void;
+  /** Default search engine used when the omnibox holds a plain-text query. */
+  searchEngine?: SearchEngineId;
 }
 
 const drag: DragRegionStyle = { WebkitAppRegion: "drag" };
@@ -129,6 +132,7 @@ export function TopBar({
   onExtensionsPopoverToggle,
   accountsOpen = false,
   onAccountsPopoverToggle,
+  searchEngine = "duckduckgo",
 }: TopBarProps) {
   const [omniboxDraft, setOmniboxDraft] = useState<string | null>(null);
   const [aboutOpen, setAboutOpen] = useState(false);
@@ -181,7 +185,11 @@ export function TopBar({
     const next = (omniboxDraft ?? "").trim();
     setOmniboxDraft(null);
     if (!next || !snap?.active_tab_id || next === activeUrl) return;
-    invoke("navigate_tab", { tabId: snap.active_tab_id, input: next }).then(onRefresh).catch(console.error);
+    // Plain-text queries go through the user's chosen search engine; URLs and
+    // bare domains pass through unchanged (Rust re-validates schemes).
+    const resolved = resolveOmniboxInput(next, searchEngine);
+    if (!resolved || resolved === activeUrl) return;
+    invoke("navigate_tab", { tabId: snap.active_tab_id, input: resolved }).then(onRefresh).catch(console.error);
   };
 
   const handleSubmit = (e: React.FormEvent) => {

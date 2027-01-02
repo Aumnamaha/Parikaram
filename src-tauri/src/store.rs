@@ -10,7 +10,32 @@ pub struct ProfileRecord {
     pub id: String,
     pub name: String,
     pub accent_color: String,
+    /// Avatar icon key (e.g. `user`, `briefcase`). Added in v0.3.25 via a
+    /// guarded `ALTER TABLE` migration so existing databases upgrade in place.
+    pub icon: String,
     pub created_at: i64,
+}
+
+/// Validates a user-facing display name (Space or Profile): trims surrounding
+/// whitespace and rejects names that are empty after trimming.
+pub fn validate_display_name(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Name cannot be empty".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Guards profile deletion: the last remaining profile and the seeded
+/// `default` profile can never be deleted.
+pub fn can_delete_profile(total_profiles: usize, requested_id: &str) -> Result<(), String> {
+    if total_profiles <= 1 {
+        return Err("Cannot delete the last remaining profile".to_string());
+    }
+    if requested_id == "default" {
+        return Err("The Default profile cannot be deleted".to_string());
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -197,7 +222,132 @@ impl StoreInner {
                 rusqlite::params![&"default", &"Default", &"#6366f1", now],
             )?;
         }
+
+        // Guarded column migrations (v0.3.25): upgrade existing user databases
+        // in place with zero data loss. No-ops when the columns already exist.
+        self.ensure_column("spaces", "icon", "TEXT NOT NULL DEFAULT 'folder'")?;
+        self.ensure_column("spaces", "color", "TEXT NOT NULL DEFAULT '#6366f1'")?;
+        self.ensure_column("profiles", "icon", "TEXT NOT NULL DEFAULT 'user'")?;
         Ok(())
+    }
+
+    /// Adds `column` to `table` only when it is missing (checked via
+    /// `PRAGMA table_info`), so repeated boots never re-run the ALTER.
+    fn ensure_column(
+        &self,
+        table: &str,
+        column: &str,
+        definition: &str,
+    ) -> Result<(), rusqlite::Error> {
+        let mut stmt = self.conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let exists = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(Result::ok)
+            .any(|name| name == column);
+        drop(stmt);
+        if !exists {
+            self.conn.execute_batch(&format!(
+                "ALTER TABLE {table} ADD COLUMN {column} {definition}"
+            ))?;
+        }
+        Ok(())
+    }
+
+    /// Renames a profile after display-name validation. Errors when the id is unknown.
+    fn rename_profile_internal(&self, profile_id: &str, name: &str) -> Result<(), String> {
+        let name = validate_display_name(name)?;
+        let changed = self
+            .conn
+            .execute(
+                "UPDATE profiles SET name=?2 WHERE id=?1",
+                rusqlite::params![profile_id, &name],
+            )
+            .map_err(|e| e.to_string())?;
+        if changed == 0 {
+            return Err("Unknown profile".to_string());
+        }
+        Ok(())
+    }
+
+    /// Persists a profile's avatar color and icon key.
+    fn update_profile_style_internal(
+        &self,
+        profile_id: &str,
+        color: &str,
+        icon: &str,
+    ) -> Result<(), String> {
+        if color.trim().is_empty() {
+            return Err("Color cannot be empty".to_string());
+        }
+        let icon = if icon.trim().is_empty() {
+            "user"
+        } else {
+            icon.trim()
+        };
+        let changed = self
+            .conn
+            .execute(
+                "UPDATE profiles SET accent_color=?2, icon=?3 WHERE id=?1",
+                rusqlite::params![profile_id, color, icon],
+            )
+            .map_err(|e| e.to_string())?;
+        if changed == 0 {
+            return Err("Unknown profile".to_string());
+        }
+        Ok(())
+    }
+
+    /// Deletes every row belonging to a profile across all per-profile tables,
+    /// then the profile itself. FTS rows are removed by the history triggers.
+    fn delete_profile_rows(&self, profile_id: &str) -> Result<(), String> {
+        for table in [
+            "spaces",
+            "tabs",
+            "history",
+            "bookmarks",
+            "notes",
+            "tasks",
+            "canvas_nodes",
+            "canvas_edges",
+            "downloads",
+            "site_permissions",
+        ] {
+            self.conn
+                .execute(
+                    &format!("DELETE FROM {table} WHERE profile_id=?1"),
+                    rusqlite::params![profile_id],
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        self.conn
+            .execute(
+                "DELETE FROM profiles WHERE id=?1",
+                rusqlite::params![profile_id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Deletes the persisted tab rows of one space of the active profile. Must
+    /// run alongside Space removal, otherwise `persist_workspace` (which only
+    /// rewrites surviving spaces) would leave orphan rows that get reassigned
+    /// to the active space on the next boot.
+    fn delete_space_rows(&self, space_id: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "DELETE FROM tabs WHERE profile_id=?1 AND space_id=?2",
+                rusqlite::params![&self.active_profile_id, space_id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn count_profiles(&self) -> Result<usize, String> {
+        let count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM profiles", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        Ok(count as usize)
     }
 
     fn record_history_internal(
@@ -535,6 +685,17 @@ impl StoreState {
             .load_workspace_snapshot()
     }
 
+    pub fn delete_space_rows(&self, space_id: &str) -> Result<(), String> {
+        self.0
+            .lock()
+            .map_err(|e| e.to_string())?
+            .delete_space_rows(space_id)
+    }
+
+    pub fn count_profiles(&self) -> Result<usize, String> {
+        self.0.lock().map_err(|e| e.to_string())?.count_profiles()
+    }
+
     pub fn active_profile_id(&self) -> String {
         self.0
             .lock()
@@ -617,7 +778,9 @@ pub async fn list_profiles(
 
     let mut stmt = guard
         .conn
-        .prepare("SELECT id, name, accent_color, created_at FROM profiles ORDER BY created_at")
+        .prepare(
+            "SELECT id, name, accent_color, icon, created_at FROM profiles ORDER BY created_at",
+        )
         .map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map(rusqlite::params![], |r| {
@@ -625,7 +788,8 @@ pub async fn list_profiles(
                 id: r.get::<_, String>(0)?,
                 name: r.get::<_, String>(1)?,
                 accent_color: r.get::<_, String>(2)?,
-                created_at: r.get::<_, i64>(3)?,
+                icon: r.get::<_, String>(3)?,
+                created_at: r.get::<_, i64>(4)?,
             })
         })
         .map_err(|e| e.to_string())?;
@@ -642,16 +806,19 @@ pub async fn create_profile(
     state: tauri::State<'_, StoreState>,
     name: String,
     accent_color: String,
+    icon: Option<String>,
 ) -> Result<(Vec<ProfileRecord>, String), String> {
+    let name = validate_display_name(&name)?;
     let pid = uuid::Uuid::new_v4().to_string();
+    let icon = icon.unwrap_or_else(|| "user".to_string());
     let now = chrono_utc_ms();
     {
         let guard = state.0.lock().map_err(|e| e.to_string())?;
         guard
             .conn
             .execute(
-                "INSERT INTO profiles (id, name, accent_color, created_at) VALUES (?1, ?2, ?3, ?4)",
-                rusqlite::params![&pid, &name, &accent_color, now],
+                "INSERT INTO profiles (id, name, accent_color, icon, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![&pid, &name, &accent_color, &icon, now],
             )
             .map_err(|e| e.to_string())?;
     }
@@ -659,36 +826,76 @@ pub async fn create_profile(
 }
 
 #[tauri::command]
-pub async fn switch_profile(
+pub async fn rename_profile(
+    state: tauri::State<'_, StoreState>,
+    profile_id: String,
+    name: String,
+) -> Result<(Vec<ProfileRecord>, String), String> {
+    {
+        let guard = state.0.lock().map_err(|e| e.to_string())?;
+        guard.rename_profile_internal(&profile_id, &name)?;
+    }
+    list_profiles(state).await
+}
+
+#[tauri::command]
+pub async fn update_profile_style(
+    state: tauri::State<'_, StoreState>,
+    profile_id: String,
+    color: String,
+    icon: String,
+) -> Result<(Vec<ProfileRecord>, String), String> {
+    {
+        let guard = state.0.lock().map_err(|e| e.to_string())?;
+        guard.update_profile_style_internal(&profile_id, &color, &icon)?;
+    }
+    list_profiles(state).await
+}
+
+/// Deletes a profile and every row it owns. Refuses to delete the seeded
+/// `default` profile or the last remaining profile. When the deleted profile
+/// is the active one, the browser falls back to `Default` and rebuilds before
+/// the fresh profile list is returned.
+#[tauri::command]
+pub async fn delete_profile(
     app: AppHandle,
     store: tauri::State<'_, StoreState>,
     browser: tauri::State<'_, crate::browser::BrowserState>,
     profile_id: String,
-) -> Result<serde_json::Value, String> {
-    // Verify isolation before mutating the selected profile or closing existing tabs.
-    crate::browser::ensure_profile_data_dir(&app, &profile_id)
-        .map_err(|error| error.to_string())?;
+) -> Result<(Vec<ProfileRecord>, String), String> {
+    let total = store.count_profiles()?;
+    can_delete_profile(total, &profile_id)?;
+    let was_active = store.active_profile_id() == profile_id;
     {
-        let mut inner = store.0.lock().map_err(|e| e.to_string())?;
-        let exists: i64 = inner
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM profiles WHERE id = ?1",
-                rusqlite::params![&profile_id],
-                |row| row.get(0),
-            )
-            .map_err(|e| e.to_string())?;
-        if exists == 0 {
-            return Err("Unknown profile".to_string());
-        }
-        inner.active_profile_id = profile_id.clone();
+        let guard = state_lock(&store)?;
+        guard.delete_profile_rows(&profile_id)?;
     }
-    // Drop pending permission prompts from the previous profile context and
-    // deny their waiting WebView2 events.
-    crate::permissions::clear_pending(&app);
-    let (spaces_json, tabs_json) = store.load_workspace_snapshot()?;
+    if was_active {
+        // Point the store back at Default and rebuild the browser from its
+        // persisted snapshot before returning the new profile list.
+        {
+            let mut guard = state_lock(&store)?;
+            guard.active_profile_id = "default".to_string();
+        }
+        crate::permissions::clear_pending(&app);
+        rebuild_browser_from_snapshot(&app, &store, &browser)?;
+    }
+    list_profiles(store).await
+}
 
-    // Rebuild BrowserState from persisted data
+fn state_lock(store: &StoreState) -> Result<std::sync::MutexGuard<'_, StoreInner>, String> {
+    store.0.lock().map_err(|e| e.to_string())
+}
+
+/// Rebuilds `BrowserInner` from the persisted workspace snapshot of the
+/// currently active profile and reconciles the native child webviews. Shared
+/// by `switch_profile` and `delete_profile` so both flows rebuild identically.
+pub(crate) fn rebuild_browser_from_snapshot(
+    app: &AppHandle,
+    store: &StoreState,
+    browser: &crate::browser::BrowserState,
+) -> Result<(), String> {
+    let (spaces_json, tabs_json) = store.load_workspace_snapshot()?;
     {
         let mut browser_inner = browser.0.lock().map_err(|e| e.to_string())?;
         browser_inner.spaces.clear();
@@ -774,11 +981,44 @@ pub async fn switch_profile(
         }
     }
 
-    let snap = browser.snapshot();
-
     #[cfg(desktop)]
-    crate::browser::sync_native_webviews(&app, &snap)?;
+    crate::browser::sync_native_webviews(app, &browser.snapshot())?;
+    Ok(())
+}
 
+#[tauri::command]
+pub async fn switch_profile(
+    app: AppHandle,
+    store: tauri::State<'_, StoreState>,
+    browser: tauri::State<'_, crate::browser::BrowserState>,
+    profile_id: String,
+) -> Result<serde_json::Value, String> {
+    // Verify isolation before mutating the selected profile or closing existing tabs.
+    crate::browser::ensure_profile_data_dir(&app, &profile_id)
+        .map_err(|error| error.to_string())?;
+    {
+        let mut inner = store.0.lock().map_err(|e| e.to_string())?;
+        let exists: i64 = inner
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM profiles WHERE id = ?1",
+                rusqlite::params![&profile_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if exists == 0 {
+            return Err("Unknown profile".to_string());
+        }
+        inner.active_profile_id = profile_id.clone();
+    }
+    // Drop pending permission prompts from the previous profile context and
+    // deny their waiting WebView2 events.
+    crate::permissions::clear_pending(&app);
+
+    // Rebuild BrowserState from the new profile's persisted snapshot.
+    rebuild_browser_from_snapshot(&app, &store, &browser)?;
+
+    let snap = browser.snapshot();
     serde_json::to_value(snap).map_err(|e| e.to_string())
 }
 
@@ -2047,5 +2287,199 @@ mod tests {
             store.site_permission("default", origin, "camera").unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn test_validate_display_name_trims_and_rejects_empty() {
+        assert_eq!(validate_display_name("  Research  ").unwrap(), "Research");
+        assert!(validate_display_name("").is_err());
+        assert!(validate_display_name("   ").is_err());
+        assert!(validate_display_name("\t\n").is_err());
+    }
+
+    #[test]
+    fn test_can_delete_profile_guards() {
+        // The last remaining profile can never go.
+        assert!(can_delete_profile(1, "work").is_err());
+        assert!(can_delete_profile(0, "work").is_err());
+        // The seeded Default profile is protected even with others around.
+        let err = can_delete_profile(3, "default").unwrap_err();
+        assert!(err.contains("Default"), "got: {err}");
+        // Any other profile of a multi-profile store is deletable.
+        assert!(can_delete_profile(3, "work").is_ok());
+    }
+
+    #[test]
+    fn test_profiles_icon_column_migration_defaults_to_user() {
+        let store = make_store().expect("failed to create in-memory store");
+        let guard = store.0.lock().unwrap();
+        // The guarded migration added the icon column with a 'user' default.
+        let icon: String = guard
+            .conn
+            .query_row("SELECT icon FROM profiles WHERE id='default'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(icon, "user");
+        // Re-running the guarded migration is a no-op, not an error.
+        guard
+            .ensure_column("profiles", "icon", "TEXT NOT NULL DEFAULT 'user'")
+            .unwrap();
+        guard
+            .ensure_column("spaces", "icon", "TEXT NOT NULL DEFAULT 'folder'")
+            .unwrap();
+        guard
+            .ensure_column("spaces", "color", "TEXT NOT NULL DEFAULT '#6366f1'")
+            .unwrap();
+    }
+
+    #[test]
+    fn test_rename_and_update_profile_style_internal() {
+        let store = make_store().expect("failed to create in-memory store");
+        {
+            let g = store.0.lock().unwrap();
+            g.conn
+                .execute(
+                    "INSERT INTO profiles (id, name, accent_color, icon, created_at) \
+                     VALUES ('work', 'Work', '#6366f1', 'user', ?1)",
+                    rusqlite::params![chrono_utc_ms()],
+                )
+                .unwrap();
+        }
+        {
+            let g = store.0.lock().unwrap();
+            g.rename_profile_internal("work", "  Deep Work  ").unwrap();
+            // Empty names are rejected and leave the row untouched.
+            assert!(g.rename_profile_internal("work", "   ").is_err());
+            // Unknown profiles error instead of silently no-op'ing.
+            assert!(g.rename_profile_internal("ghost", "x").is_err());
+            g.update_profile_style_internal("work", "#22d3ee", "briefcase")
+                .unwrap();
+            assert!(g
+                .update_profile_style_internal("work", "  ", "user")
+                .is_err());
+        }
+        let guard = store.0.lock().unwrap();
+        let (name, color, icon): (String, String, String) = guard
+            .conn
+            .query_row(
+                "SELECT name, accent_color, icon FROM profiles WHERE id='work'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(name, "Deep Work");
+        assert_eq!(color, "#22d3ee");
+        assert_eq!(icon, "briefcase");
+    }
+
+    #[test]
+    fn test_delete_profile_rows_removes_every_profile_row() {
+        let store = make_store().expect("failed to create in-memory store");
+        let now = chrono_utc_ms();
+        {
+            let g = store.0.lock().unwrap();
+            g.conn
+                .execute(
+                    "INSERT INTO profiles (id, name, accent_color, icon, created_at) \
+                     VALUES ('work', 'Work', '#6366f1', 'user', ?1)",
+                    rusqlite::params![now],
+                )
+                .unwrap();
+            g.conn
+                .execute(
+                    "INSERT INTO spaces (id, profile_id, name, icon, color, sort_order) \
+                     VALUES ('s1', 'work', 'Work', 'folder', '#6366f1', 0)",
+                    [],
+                )
+                .unwrap();
+            g.conn
+                .execute(
+                    "INSERT INTO tabs (id, profile_id, space_id, title, url, pinned, sort_order) \
+                     VALUES ('t1', 'work', 's1', 'Tab', 'https://example.com', 0, 0)",
+                    [],
+                )
+                .unwrap();
+            g.conn
+                .execute(
+                    "INSERT INTO history (profile_id, url, title, visit_count, visited_at) \
+                     VALUES ('work', 'https://example.com', 'Tab', 1, ?1)",
+                    rusqlite::params![now],
+                )
+                .unwrap();
+            g.conn
+                .execute(
+                    "INSERT INTO downloads (id, profile_id, file_name, url, destination_path, status, created_at) \
+                     VALUES ('d1', 'work', 'a.pdf', 'https://example.com/a.pdf', '/tmp/a.pdf', 'completed', ?1)",
+                    rusqlite::params![now],
+                )
+                .unwrap();
+        }
+        {
+            let g = store.0.lock().unwrap();
+            g.delete_profile_rows("work").unwrap();
+        }
+        let guard = store.0.lock().unwrap();
+        for table in [
+            "spaces",
+            "tabs",
+            "history",
+            "bookmarks",
+            "notes",
+            "tasks",
+            "canvas_nodes",
+            "canvas_edges",
+            "downloads",
+            "site_permissions",
+        ] {
+            let count: i64 = guard
+                .conn
+                .query_row(
+                    &format!("SELECT COUNT(*) FROM {table} WHERE profile_id='work'"),
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 0, "{table} still holds rows of the deleted profile");
+        }
+        let profile_left: i64 = guard
+            .conn
+            .query_row("SELECT COUNT(*) FROM profiles WHERE id='work'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(profile_left, 0, "the profile row itself must be gone");
+        // The untouched default profile and its data survive.
+        let profiles: i64 = guard
+            .conn
+            .query_row("SELECT COUNT(*) FROM profiles", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(profiles, 1);
+    }
+
+    #[test]
+    fn test_delete_space_rows_only_touches_that_space() {
+        let store = make_store().expect("failed to create in-memory store");
+        let tabs_json = serde_json::json!([
+            {"id":"t1","title":"One","url":"https://example.com/1","pinned":false},
+            {"id":"t2","title":"Two","url":"https://example.com/2","pinned":false}
+        ])
+        .to_string();
+        store
+            .sync_workspace_snapshot("space-a", &tabs_json)
+            .unwrap();
+
+        store.delete_space_rows("space-a").unwrap();
+
+        let (_spaces, tabs) = store.load_workspace_snapshot().unwrap();
+        assert_eq!(tabs.len(), 0, "deleted space rows must not be reassignable");
+
+        // A different space's rows are never touched.
+        store
+            .sync_workspace_snapshot("space-b", &tabs_json)
+            .unwrap();
+        store.delete_space_rows("space-a").unwrap();
+        let (_spaces2, tabs2) = store.load_workspace_snapshot().unwrap();
+        assert_eq!(tabs2.len(), 2);
     }
 }

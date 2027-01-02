@@ -17,6 +17,7 @@ import { ErrorBoundary } from "./components/ErrorBoundary";
 import { WorkCanvas } from "./components/WorkCanvas";
 import { START_URL, isStartUrl } from "./lib/start-page";
 import { applyTheme, auraForSpace, readStoredTheme, type ThemeId } from "./lib/theme";
+import { applyAccent, readSettings, saveSettings, type AppSettings } from "./lib/settings";
 import { HAS_TAURI } from "./lib/tauri";
 import { formatShortcut, isModKey } from "./utils/shortcuts";
 import { ShortcutBadge } from "./components/ShortcutBadge";
@@ -100,6 +101,9 @@ function App() {
   // Settings modal (v0.3.24): hosts the manual "Updates & Version" checker.
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [theme, setTheme] = useState<ThemeId>(readStoredTheme);
+  // App settings (v0.3.25): accent theme, new-tab wallpaper, sidebar density,
+  // default search engine and shield default — persisted in localStorage.
+  const [settings, setSettings] = useState<AppSettings>(readSettings);
 
   // Store state (Phase 3B)
   const [profiles, setProfiles] = useState<ProfileRecord[]>([]);
@@ -325,6 +329,30 @@ function App() {
     const timer = window.setInterval(sweep, 60_000);
     return () => window.clearInterval(timer);
   }, [windowActive]);
+
+  const updateSettings = useCallback((patch: Partial<AppSettings>) => {
+    setSettings((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  // Persist + apply accent whenever settings change (also runs once on mount).
+  useEffect(() => {
+    saveSettings(settings);
+    applyAccent(settings.accent);
+  }, [settings]);
+
+  // Default shield enforcement (v0.3.25): align the live global shield toggle
+  // with the persisted default once the backend status has loaded.
+  useEffect(() => {
+    if (!HAS_TAURI || !shieldStatus) return;
+    if (shieldStatus.enabled === settings.shieldDefault) return;
+    const current = snapRef.current;
+    invoke("toggle_global_shield", {
+      activeUrl: current.tabs.find((t) => t.id === current.active_tab_id)?.url,
+      activeTabId: current.active_tab_id,
+    })
+      .then((s) => setShieldStatus(s as ShieldStatus))
+      .catch((e) => console.error("Failed to sync shield default:", e));
+  }, [settings.shieldDefault, shieldStatus]);
 
   const fetchShieldStatus = useCallback(() => {
     if (!HAS_TAURI) return;
@@ -756,6 +784,7 @@ function App() {
             onOpenCommandPalette={() => setCommandPaletteOpen(true)}
             onToggleAiSidebar={() => setAiSidebarOpen((p) => !p)}
             aiOpen={aiSidebarOpen}
+            searchEngine={settings.searchEngine}
             shieldStatus={shieldStatus}
             onShieldStatusChange={setShieldStatus}
             shieldOpen={shieldPopoverOpen}
@@ -797,6 +826,8 @@ function App() {
               activeProfileId={activeProfileId}
               theme={theme}
               onThemeChange={setTheme}
+              density={settings.sidebarDensity}
+              onProfilesChanged={refreshStore}
             />
           )}
 
@@ -813,6 +844,7 @@ function App() {
                   <ViewportHost
                     snap={snap}
                     onRefresh={refreshTabs}
+                    wallpaperEnabled={settings.newTabWallpaper}
                     blockedCount={shieldStatus?.total_blocked ?? 0}
                     isActive={windowActive}
                     findOpen={findOpen}
@@ -866,7 +898,18 @@ function App() {
 
       {aboutOpen && <AboutModal onClose={() => setAboutOpen(false)} />}
 
-      {settingsOpen && <SettingsModal onClose={() => setSettingsOpen(false)} />}
+      {settingsOpen && (
+        <SettingsModal
+          onClose={() => setSettingsOpen(false)}
+          settings={settings}
+          onSettingsChange={updateSettings}
+          snap={snap}
+          profiles={profiles}
+          activeProfileId={activeProfileId}
+          onRefresh={refreshTabs}
+          onProfilesChanged={refreshStore}
+        />
+      )}
 
       {commandPaletteOpen && (
         <CommandPalette

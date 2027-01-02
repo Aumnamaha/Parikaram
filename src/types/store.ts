@@ -4,6 +4,8 @@ export interface ProfileRecord {
   id: string;
   name: string;
   accent_color: string;
+  /** Avatar icon key (added in v0.3.25; older rows default to `user`). */
+  icon: string;
   created_at: number;
 }
 

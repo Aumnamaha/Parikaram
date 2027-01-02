@@ -1,11 +1,15 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   ChevronLeft,
   ChevronRight,
   Columns2,
+  MoreHorizontal,
+  Paintbrush,
+  Pencil,
   Plus,
   Moon,
   Rows2,
+  Trash2,
   X,
   Pin,
   SplitSquareHorizontal,
@@ -35,6 +39,7 @@ import type { DragRegionStyle } from "../types/style";
 import { getFavicon } from "../lib/url";
 import { isStartUrl } from "../lib/start-page";
 import { THEMES, type ThemeId } from "../lib/theme";
+import { canDeleteSpace, type SidebarDensity } from "../lib/settings";
 import { formatShortcut } from "../utils/shortcuts";
 import { ShortcutBadge } from "./ShortcutBadge";
 
@@ -49,6 +54,20 @@ interface SidebarProps {
   activeProfileId?: string;
   theme: ThemeId;
   onThemeChange: (theme: ThemeId) => void;
+  /** Sidebar rail density (Settings → Appearance, v0.3.25). */
+  density?: SidebarDensity;
+  /** Reloads the profile list after create/rename/style/delete in the popover. */
+  onProfilesChanged?: () => void;
+}
+
+/* Custom Space context menu palette (v0.3.25): 6 clean icons + 6 accents. */
+const SPACE_MENU_ICONS = ["folder", "globe", "code", "book", "star", "zap"] as const;
+const SPACE_MENU_COLORS = ["#6366f1", "#22d3ee", "#34d399", "#f59e0b", "#fb7185", "#a855f7"] as const;
+
+interface SpaceMenuState {
+  spaceId: string;
+  x: number;
+  y: number;
 }
 
 const noDrag: DragRegionStyle = { WebkitAppRegion: "no-drag" };
@@ -103,6 +122,8 @@ export function Sidebar({
   activeProfileId = "default",
   theme,
   onThemeChange,
+  density = "comfortable",
+  onProfilesChanged,
 }: SidebarProps) {
   const [showSpaceCreator, setShowSpaceCreator] = useState(false);
   const [newSpaceName, setNewSpaceName] = useState("");
@@ -110,6 +131,33 @@ export function Sidebar({
   const [newSpaceColor, setNewSpaceColor] = useState("#6366f1");
   // Ctrl/Cmd + Left-Click multi-select (max 2 tabs) for the split picker.
   const [selectedTabIds, setSelectedTabIds] = useState<string[]>([]);
+  // Custom Space management (v0.3.25): context menu, inline rename, style panel.
+  const [spaceMenu, setSpaceMenu] = useState<SpaceMenuState | null>(null);
+  const [renamingSpaceId, setRenamingSpaceId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
+  const [customizeSpaceId, setCustomizeSpaceId] = useState<string | null>(null);
+
+  // Dismiss the Space context menu on outside click or Escape.
+  useEffect(() => {
+    if (!spaceMenu && !renamingSpaceId && !customizeSpaceId) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setSpaceMenu(null);
+        setRenamingSpaceId(null);
+        setCustomizeSpaceId(null);
+      }
+    };
+    const onMouseDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement;
+      if (!target.closest("[data-space-menu]")) setSpaceMenu(null);
+    };
+    document.addEventListener("keydown", onKey);
+    document.addEventListener("mousedown", onMouseDown);
+    return () => {
+      document.removeEventListener("keydown", onKey);
+      document.removeEventListener("mousedown", onMouseDown);
+    };
+  }, [spaceMenu, renamingSpaceId, customizeSpaceId]);
 
   /* snap is always non-null — App.tsx initializes DEFAULT_SNAPSHOT */
   if (!snap) {
@@ -172,6 +220,56 @@ export function Sidebar({
     invoke("create_tab", { url: null, pinned: false }).then(onRefresh).catch(console.error);
   };
 
+  /* ── Custom Space management handlers (v0.3.25) ── */
+  const startSpaceRename = (spaceId: string, currentName: string) => {
+    setSpaceMenu(null);
+    setRenameDraft(currentName);
+    setRenamingSpaceId(spaceId);
+  };
+
+  const commitSpaceRename = async (spaceId: string) => {
+    const name = renameDraft.trim();
+    setRenamingSpaceId(null);
+    if (!name) return;
+    try {
+      await invoke("rename_space", { spaceId, name });
+      onRefresh();
+    } catch (e) {
+      console.error("Rename space failed:", e);
+    }
+  };
+
+  const openSpaceMenu = (e: React.MouseEvent, spaceId: string) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setSpaceMenu({ spaceId, x: e.clientX, y: e.clientY });
+  };
+
+  const applySpaceStyle = async (spaceId: string, icon: string, color: string) => {
+    try {
+      await invoke("update_space_style", { spaceId, icon, color });
+      onRefresh();
+    } catch (e) {
+      console.error("Update space style failed:", e);
+    }
+  };
+
+  const deleteSpaceById = async (spaceId: string) => {
+    const guard = canDeleteSpace(snap.spaces.length);
+    if (guard) {
+      console.error(guard);
+      return;
+    }
+    setSpaceMenu(null);
+    setCustomizeSpaceId(null);
+    try {
+      await invoke("delete_space", { spaceId });
+      onRefresh();
+    } catch (e) {
+      console.error("Delete space failed:", e);
+    }
+  };
+
   // The creator form only fits in the expanded drawer, so collapse first.
   const openSpaceCreator = () => {
     if (collapsed) onToggleCollapse();
@@ -181,9 +279,11 @@ export function Sidebar({
   return (
     <aside
       className={`glass glass-static edge-light relative z-20 flex h-full shrink-0 flex-col overflow-hidden py-2.5 transition-all duration-200 ${
-        collapsed ? "w-[56px] min-w-[56px]" : "w-[205px] min-w-[205px]"
+        collapsed ? "w-[56px] min-w-[56px]" : density === "compact" ? "w-[180px] min-w-[180px]" : "w-[205px] min-w-[205px]"
       }`}
       style={noDrag}
+      // The native WebView2 context menu must never appear on sidebar items.
+      onContextMenu={(e) => e.preventDefault()}
     >
       {/* ── Pinned header: expand / collapse toggle ── */}
       <div className={`shrink-0 ${collapsed ? "flex justify-center pb-2" : "flex items-center justify-between pb-2 pl-3 pr-2"}`}>
@@ -213,34 +313,96 @@ export function Sidebar({
 
       {/* ── Middle scrollable icon list (12px gaps, never squashed) ── */}
       <div
-        className={`rail-scroll flex w-full flex-1 flex-col gap-3 overflow-y-auto px-2 py-1 ${
-          collapsed ? "items-center" : "items-stretch"
-        }`}
+        className={`rail-scroll flex w-full flex-1 overflow-y-auto px-2 py-1 ${
+          density === "compact" ? "gap-2" : "gap-3"
+        } ${collapsed ? "items-center" : "items-stretch"}`}
       >
-        {/* Spaces */}
+        {/* Spaces (right-click / double-click / ••• opens the custom Space menu) */}
         {snap.spaces.map((space) => (
-          <button
-            key={space.id}
-            onClick={() => invoke("switch_space", { spaceId: space.id }).then(onRefresh).catch(console.error)}
-            aria-label={`Switch to ${space.name}`}
-            aria-pressed={space.id === snap.active_space_id}
-            title={space.name}
-            className={`flex h-9 shrink-0 items-center rounded-xl border border-transparent transition-all duration-200 hover:bg-[var(--glass-hover)] ${
-              collapsed ? "w-9 justify-center" : "w-full justify-start gap-2.5 px-2.5"
-            }`}
-            style={
-              space.id === snap.active_space_id
-                ? {
-                    color: space.color,
-                    backgroundColor: `color-mix(in srgb, ${space.color} 16%, transparent)`,
-                    borderColor: `color-mix(in srgb, ${space.color} 45%, transparent)`,
-                  }
-                : undefined
-            }
-          >
-            <SpaceIcon name={space.icon} />
-            {!collapsed && <span className="truncate text-xs font-medium">{space.name}</span>}
-          </button>
+          <div key={space.id} className={`shrink-0 ${collapsed ? "" : "group/space relative"}`} data-space-menu>
+            {renamingSpaceId === space.id ? (
+              <input
+                type="text"
+                value={renameDraft}
+                onChange={(e) => setRenameDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") void commitSpaceRename(space.id);
+                  if (e.key === "Escape") setRenamingSpaceId(null);
+                }}
+                aria-label={`Rename ${space.name}`}
+                title="Enter to save · Esc to cancel"
+                className={`field !h-9 !text-xs ${collapsed ? "w-9 !px-1.5" : "w-full"}`}
+                autoFocus
+              />
+            ) : (
+              <button
+                onClick={() => invoke("switch_space", { spaceId: space.id }).then(onRefresh).catch(console.error)}
+                onDoubleClick={() => startSpaceRename(space.id, space.name)}
+                onContextMenu={(e) => openSpaceMenu(e, space.id)}
+                aria-label={`Switch to ${space.name}`}
+                aria-pressed={space.id === snap.active_space_id}
+                title={collapsed ? space.name : `${space.name} — right-click or double-click to manage`}
+                className={`flex h-9 shrink-0 items-center rounded-xl border border-transparent transition-all duration-200 hover:bg-[var(--glass-hover)] ${
+                  collapsed ? "w-9 justify-center" : `w-full justify-start gap-2.5 px-2.5 ${customizeSpaceId === space.id || renamingSpaceId === space.id ? "pr-8" : ""}`
+                }`}
+                style={
+                  space.id === snap.active_space_id
+                    ? {
+                        color: space.color,
+                        backgroundColor: `color-mix(in srgb, ${space.color} 16%, transparent)`,
+                        borderColor: `color-mix(in srgb, ${space.color} 45%, transparent)`,
+                      }
+                    : undefined
+                }
+              >
+                <SpaceIcon name={space.icon} />
+                {!collapsed && <span className="truncate text-xs font-medium">{space.name}</span>}
+              </button>
+            )}
+            {!collapsed && renamingSpaceId !== space.id && (
+              <button
+                onClick={(e) => openSpaceMenu(e, space.id)}
+                aria-label={`Manage ${space.name}`}
+                title={`Manage ${space.name}`}
+                className="absolute right-1 top-1/2 flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-lg text-[var(--text-muted)] opacity-0 transition-opacity hover:bg-[var(--glass-hover)] hover:text-[var(--text-primary)] focus-visible:opacity-100 group-hover/space:opacity-100"
+              >
+                <MoreHorizontal size={12} />
+              </button>
+            )}
+            {customizeSpaceId === space.id && (
+              <div className="glass-soft animate-rise mt-1.5 space-y-2 rounded-xl p-2" data-space-menu>
+                <div className="flex items-center gap-1">
+                  {SPACE_MENU_ICONS.map((icon) => (
+                    <button
+                      key={icon}
+                      onClick={() => void applySpaceStyle(space.id, icon, space.color)}
+                      aria-label={`Use ${icon} icon`}
+                      title={icon}
+                      className={`flex h-6 w-6 items-center justify-center rounded-lg transition-colors hover:bg-[var(--glass-hover)] ${
+                        space.icon === icon ? "bg-[var(--accent-soft)] text-[var(--accent)]" : "text-[var(--text-secondary)]"
+                      }`}
+                    >
+                      <SpaceIcon name={icon} size={12} />
+                    </button>
+                  ))}
+                </div>
+                <div className="flex items-center gap-1.5">
+                  {SPACE_MENU_COLORS.map((color) => (
+                    <button
+                      key={color}
+                      onClick={() => void applySpaceStyle(space.id, space.icon, color)}
+                      aria-label={`Use accent ${color}`}
+                      title={color}
+                      className={`h-[18px] w-[18px] rounded-full border transition-transform hover:scale-110 ${
+                        space.color.toLowerCase() === color ? "border-white/70 ring-1 ring-white/40" : "border-white/15"
+                      }`}
+                      style={{ backgroundColor: color }}
+                    />
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
         ))}
 
         {/* Space creator (expanded drawer only) */}
@@ -477,9 +639,10 @@ export function Sidebar({
               onCreateNew={() => {
                 const name = `Profile ${profiles.length + 1}`;
                 invoke("create_profile", { name, accentColor: "#6366f1" })
-                  .then(() => onRefresh())
+                  .then(() => onProfilesChanged?.())
                   .catch(console.error);
               }}
+              onProfilesChanged={onProfilesChanged}
             />
 
             <div className="flex items-center justify-between px-1">
@@ -507,6 +670,56 @@ export function Sidebar({
           </>
         )}
       </div>
+
+      {/* ── Custom glass Space context menu (replaces the native WebView2 menu) ── */}
+      {spaceMenu &&
+        (() => {
+          const space = snap.spaces.find((s) => s.id === spaceMenu.spaceId);
+          if (!space) return null;
+          const soleSpace = snap.spaces.length <= 1;
+          return (
+            <div
+              data-space-menu
+              role="menu"
+              aria-label={`Actions for ${space.name}`}
+              className="glass edge-light animate-rise fixed z-[90] w-48 overflow-hidden rounded-xl border border-white/10 py-1 shadow-2xl"
+              style={{
+                left: Math.min(spaceMenu.x, window.innerWidth - 200),
+                top: Math.min(spaceMenu.y, window.innerHeight - 150),
+                WebkitAppRegion: "no-drag",
+              } as DragRegionStyle}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <button
+                role="menuitem"
+                onClick={() => startSpaceRename(space.id, space.name)}
+                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[11.5px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--glass-quiet)] hover:text-[var(--text-primary)]"
+              >
+                <Pencil size={11} /> Rename Space
+              </button>
+              <button
+                role="menuitem"
+                onClick={() => {
+                  setSpaceMenu(null);
+                  setCustomizeSpaceId(customizeSpaceId === space.id ? null : space.id);
+                }}
+                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[11.5px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--glass-quiet)] hover:text-[var(--text-primary)]"
+              >
+                <Paintbrush size={11} /> Customize Icon &amp; Accent
+              </button>
+              <div className="my-1 h-px bg-[var(--stroke-soft)]" aria-hidden="true" />
+              <button
+                role="menuitem"
+                disabled={soleSpace}
+                title={soleSpace ? "Cannot delete the only remaining Space" : "Delete this Space and its tabs"}
+                onClick={() => void deleteSpaceById(space.id)}
+                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[11.5px] text-rose-300 transition-colors hover:bg-rose-500/15 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent"
+              >
+                <Trash2 size={11} /> Delete Space
+              </button>
+            </div>
+          );
+        })()}
     </aside>
   );
 }

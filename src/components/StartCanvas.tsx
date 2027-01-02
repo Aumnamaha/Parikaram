@@ -27,6 +27,8 @@ interface StartCanvasProps {
   blockedCount: number;
   onRefresh: () => void;
   isActive?: boolean;
+  /** New Tab ambient photo backdrop (Settings → Appearance, v0.3.25). */
+  wallpaperEnabled?: boolean;
 }
 
 const FOCUS_SECONDS = 30 * 60;
@@ -74,7 +76,7 @@ function formatClock(totalSeconds: number): string {
   return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
 }
 
-export function StartCanvas({ snap, blockedCount, onRefresh, isActive = true }: StartCanvasProps) {
+export function StartCanvas({ snap, blockedCount, onRefresh, isActive = true, wallpaperEnabled = true }: StartCanvasProps) {
   const activeSpace = snap.spaces.find((s) => s.id === snap.active_space_id);
   const spaceId = snap.active_space_id;
   const accent = activeSpace?.color ?? "var(--accent)";
@@ -173,10 +175,10 @@ export function StartCanvas({ snap, blockedCount, onRefresh, isActive = true }: 
     }, 250);
   };
 
-  const wallpaperSrc = wallpaper ? wallpaperUrl(wallpaper.current) : null;
+  const wallpaperSrc = wallpaperEnabled && wallpaper ? wallpaperUrl(wallpaper.current) : null;
 
   return (
-    <div className={`relative h-full w-full overflow-hidden ${wallpaper ? "wallpaper-surface" : ""}`}>
+    <div className={`relative h-full w-full overflow-hidden ${wallpaperSrc ? "wallpaper-surface" : ""}`}>
       {/* ── Daily Spotlight wallpaper: full-bleed, cross-fades on refresh ── */}
       {wallpaper && wallpaperSrc && (
         <div className="pointer-events-none absolute inset-0" aria-hidden="true">

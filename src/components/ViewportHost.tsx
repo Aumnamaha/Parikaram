@@ -21,6 +21,8 @@ interface ViewportHostProps {
   permissionRequest?: PermissionRequest | null;
   permissionBusy?: boolean;
   onPermissionRespond?: (decision: "allow" | "deny", persist: boolean) => void;
+  /** New Tab ambient photo backdrop (Settings → Appearance, v0.3.25). */
+  wallpaperEnabled?: boolean;
 }
 
 export function ViewportHost({
@@ -33,6 +35,7 @@ export function ViewportHost({
   permissionRequest = null,
   permissionBusy = false,
   onPermissionRespond,
+  wallpaperEnabled = true,
 }: ViewportHostProps) {
   // Native child webviews are positioned from this rect, so the find pill keeps
   // its own strip instead of being painted underneath the page surface.
@@ -104,6 +107,7 @@ export function ViewportHost({
             snap={snap}
             blockedCount={blockedCount}
             isActive={isActive}
+            wallpaperEnabled={wallpaperEnabled}
             onRefresh={onRefresh}
           />
         ) : !HAS_TAURI || !snap ? (

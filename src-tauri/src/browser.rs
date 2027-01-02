@@ -3172,6 +3172,138 @@ pub async fn switch_space(
     sync_and_snapshot!(&app, &state)
 }
 
+/// Pure Space-removal logic shared by the `delete_space` command and tests:
+/// drops the space, removes its tabs, re-derives the active tab/space when the
+/// removed one was active, and guarantees at least one live tab remains.
+pub fn remove_space_from_inner(inner: &mut BrowserInner, space_id: &str) -> Result<(), String> {
+    if inner.spaces.len() <= 1 {
+        return Err("Cannot delete the only remaining Space".to_string());
+    }
+    let Some(index) = inner.spaces.iter().position(|s| s.id == space_id) else {
+        return Err("Unknown space".to_string());
+    };
+    inner.spaces.remove(index);
+    inner.tabs.retain(|t| t.space_id != space_id);
+
+    if inner.active_space_id == space_id {
+        inner.active_space_id = inner.spaces[0].id.clone();
+    }
+    let active_tab_gone = inner
+        .active_tab_id
+        .as_ref()
+        .map(|id| !inner.tabs.iter().any(|t| &t.id == id))
+        .unwrap_or(true);
+    if let Some(split_id) = inner.split_tab_id.clone() {
+        if !inner.tabs.iter().any(|t| t.id == split_id) {
+            inner.split_tab_id = None;
+        }
+    }
+    if !active_tab_gone {
+        // The current tab survived; keep it focused.
+        return Ok(());
+    }
+
+    // Re-derive the active tab for the (possibly new) active space.
+    let space_id = inner.active_space_id.clone();
+    inner.active_tab_id = None;
+    if let Some(pos) = inner
+        .tabs
+        .iter()
+        .position(|t| t.space_id == space_id && !t.pinned)
+        .or_else(|| inner.tabs.iter().position(|t| t.space_id == space_id))
+    {
+        for t in &mut inner.tabs {
+            t.is_active = false;
+        }
+        inner.tabs[pos].is_active = true;
+        inner.tabs[pos].is_sleeping = false;
+        inner.tabs[pos].last_active_at = crate::store::chrono_utc_ms();
+        inner.active_tab_id = Some(inner.tabs[pos].id.clone());
+    } else {
+        let tid = uuid::Uuid::new_v4().to_string();
+        inner.tabs.push(TabInfo {
+            id: tid.clone(),
+            space_id,
+            title: "Welcome to Parikaram".to_string(),
+            url: START_URL.to_string(),
+            pinned: false,
+            is_active: true,
+            is_loading: false,
+            last_active_at: crate::store::chrono_utc_ms(),
+            is_sleeping: false,
+        });
+        inner.active_tab_id = Some(tid);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn rename_space(
+    app: AppHandle,
+    store: tauri::State<'_, crate::store::StoreState>,
+    state: tauri::State<'_, BrowserState>,
+    space_id: String,
+    name: String,
+) -> Result<serde_json::Value, String> {
+    let name = crate::store::validate_display_name(&name)?;
+    let mut inner = state.0.lock().map_err(|e| e.to_string())?;
+    let Some(space) = inner.spaces.iter_mut().find(|s| s.id == space_id) else {
+        return Err("Unknown space".to_string());
+    };
+    space.name = name;
+    drop(inner);
+    persist_workspace(&store, &state).ok();
+    sync_and_snapshot!(&app, &state)
+}
+
+#[tauri::command]
+pub async fn update_space_style(
+    app: AppHandle,
+    store: tauri::State<'_, crate::store::StoreState>,
+    state: tauri::State<'_, BrowserState>,
+    space_id: String,
+    icon: String,
+    color: String,
+) -> Result<serde_json::Value, String> {
+    if color.trim().is_empty() {
+        return Err("Color cannot be empty".to_string());
+    }
+    let icon = if icon.trim().is_empty() {
+        "folder"
+    } else {
+        icon.trim()
+    };
+    let mut inner = state.0.lock().map_err(|e| e.to_string())?;
+    let Some(space) = inner.spaces.iter_mut().find(|s| s.id == space_id) else {
+        return Err("Unknown space".to_string());
+    };
+    space.icon = icon.to_string();
+    space.color = color.trim().to_string();
+    drop(inner);
+    persist_workspace(&store, &state).ok();
+    sync_and_snapshot!(&app, &state)
+}
+
+/// Deletes a Space, its tabs (in memory and in SQLite) and re-focuses the
+/// nearest surviving tab. Refuses to delete the only remaining Space.
+#[tauri::command]
+pub async fn delete_space(
+    app: AppHandle,
+    store: tauri::State<'_, crate::store::StoreState>,
+    state: tauri::State<'_, BrowserState>,
+    space_id: String,
+) -> Result<serde_json::Value, String> {
+    {
+        let mut inner = state.0.lock().map_err(|e| e.to_string())?;
+        remove_space_from_inner(&mut inner, &space_id)?;
+    }
+    // Drop the deleted space's persisted tab rows so they are never reassigned
+    // to another space on the next boot.
+    store.delete_space_rows(&space_id)?;
+    persist_workspace(&store, &state).ok();
+    sync_and_snapshot!(&app, &state)
+}
+
 #[tauri::command]
 pub async fn create_tab(
     app: AppHandle,
@@ -4661,5 +4793,128 @@ mod tests {
         assert!(!take_popup_fallback(
             "https://github.com/login/oauth/authorize?handoff=2"
         ));
+    }
+
+    fn make_tab(space_id: &str, active: bool) -> TabInfo {
+        TabInfo {
+            id: uuid::Uuid::new_v4().to_string(),
+            space_id: space_id.to_string(),
+            title: "Tab".to_string(),
+            url: "https://example.com".to_string(),
+            pinned: false,
+            is_active: active,
+            is_loading: false,
+            last_active_at: crate::store::chrono_utc_ms(),
+            is_sleeping: false,
+        }
+    }
+
+    #[test]
+    fn test_remove_space_rejects_last_space() {
+        let mut inner = BrowserInner::default();
+        let only = inner.spaces[0].id.clone();
+        let err = remove_space_from_inner(&mut inner, &only).unwrap_err();
+        assert!(err.contains("only remaining Space"), "got: {err}");
+        // State untouched.
+        assert_eq!(inner.spaces.len(), 1);
+        assert_eq!(inner.tabs.len(), 1);
+    }
+
+    #[test]
+    fn test_remove_space_unknown_space_errors() {
+        let mut inner = BrowserInner::default();
+        inner.spaces.push(Space {
+            id: "space-work".to_string(),
+            name: "Work".to_string(),
+            icon: "folder".to_string(),
+            color: "#6366f1".to_string(),
+        });
+        let err = remove_space_from_inner(&mut inner, "space-missing").unwrap_err();
+        assert_eq!(err, "Unknown space");
+        assert_eq!(inner.spaces.len(), 2);
+    }
+
+    #[test]
+    fn test_remove_space_removes_tabs_and_switches_active() {
+        let mut inner = BrowserInner::default();
+        inner.spaces.push(Space {
+            id: "space-work".to_string(),
+            name: "Work".to_string(),
+            icon: "folder".to_string(),
+            color: "#6366f1".to_string(),
+        });
+        let work_tab = make_tab("space-work", false);
+        let work_id = work_tab.id.clone();
+        inner.tabs.push(work_tab);
+        inner.active_space_id = "space-work".to_string();
+        inner.active_tab_id = Some(work_id.clone());
+        inner.split_tab_id = Some(work_id);
+
+        remove_space_from_inner(&mut inner, "space-work").expect("delete failed");
+
+        assert_eq!(inner.spaces.len(), 1);
+        assert_eq!(inner.active_space_id, "space-personal");
+        assert!(inner.tabs.iter().all(|t| t.space_id == "space-personal"));
+        assert!(
+            inner.split_tab_id.is_none(),
+            "split tab of deleted space must clear"
+        );
+        let active_id = inner.active_tab_id.clone().expect("active tab must exist");
+        let active = inner
+            .tabs
+            .iter()
+            .find(|t| t.id == active_id)
+            .expect("tab gone");
+        assert!(active.is_active);
+        assert_eq!(active.space_id, "space-personal");
+    }
+
+    #[test]
+    fn test_remove_space_creates_welcome_tab_when_none_survive() {
+        let mut inner = BrowserInner::default();
+        inner.tabs.clear();
+        inner.active_tab_id = None;
+        inner.spaces.push(Space {
+            id: "space-work".to_string(),
+            name: "Work".to_string(),
+            icon: "folder".to_string(),
+            color: "#6366f1".to_string(),
+        });
+        let work_tab = make_tab("space-work", true);
+        let work_id = work_tab.id.clone();
+        inner.tabs.push(work_tab);
+        inner.active_space_id = "space-work".to_string();
+        inner.active_tab_id = Some(work_id);
+
+        remove_space_from_inner(&mut inner, "space-work").expect("delete failed");
+
+        assert_eq!(inner.tabs.len(), 1, "a welcome tab must be created");
+        assert_eq!(inner.tabs[0].space_id, "space-personal");
+        assert!(inner.tabs[0].is_active);
+        assert_eq!(
+            inner.active_tab_id.as_deref(),
+            Some(inner.tabs[0].id.as_str())
+        );
+    }
+
+    #[test]
+    fn test_remove_space_keeps_surviving_active_tab_focused() {
+        let mut inner = BrowserInner::default();
+        inner.spaces.push(Space {
+            id: "space-work".to_string(),
+            name: "Work".to_string(),
+            icon: "folder".to_string(),
+            color: "#6366f1".to_string(),
+        });
+        // Extra tab inside the space being deleted; the personal welcome tab
+        // stays active and must survive untouched.
+        inner.tabs.push(make_tab("space-work", false));
+        let welcome_id = inner.tabs[0].id.clone();
+
+        remove_space_from_inner(&mut inner, "space-work").expect("delete failed");
+
+        assert_eq!(inner.tabs.len(), 1);
+        assert_eq!(inner.active_tab_id.as_deref(), Some(welcome_id.as_str()));
+        assert!(inner.tabs[0].is_active);
     }
 }
