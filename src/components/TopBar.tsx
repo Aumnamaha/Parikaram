@@ -30,10 +30,17 @@ import type { ShieldStatus, DownloadRecord, DownloadProgressPayload } from "../t
 import { DownloadsPopover } from "./DownloadsPopover";
 import type { DragRegionStyle } from "../types/style";
 import { getHost } from "../lib/url";
+import {
+  buildGoogleAuthContinueUrl,
+  getGoogleAccountSlot,
+  isGoogleWorkspaceUrl,
+  rewriteGoogleAccountSlotUrl,
+} from "../lib/googleAccounts";
 import { isStartUrl } from "../lib/start-page";
 import { formatShortcut } from "../utils/shortcuts";
 import { ShortcutBadge } from "./ShortcutBadge";
 import { AboutModal, ParikaramLogo } from "./ParikaramLogo";
+import { UpdateIndicator } from "./UpdateIndicator";
 
 interface TopBarProps {
   snap: BrowserSnapshot | null;
@@ -51,6 +58,8 @@ interface TopBarProps {
   onShieldStatusChange: (status: ShieldStatus) => void;
   shieldOpen: boolean;
   onShieldPopoverToggle: (open: boolean) => void;
+  updateOpen?: boolean;
+  onUpdatePopoverToggle?: (open: boolean) => void;
   workMode?: boolean;
   onToggleWorkMode?: () => void;
   aiOpen?: boolean;
@@ -69,6 +78,7 @@ interface TopBarProps {
 
 const drag: DragRegionStyle = { WebkitAppRegion: "drag" };
 const noDrag: DragRegionStyle = { WebkitAppRegion: "no-drag" };
+type PopoverAnchor = { top: number; right: number };
 
 /**
  * Uniform right-side toolbar button: 32px square (or pill for the Shields
@@ -88,90 +98,6 @@ const TRAFFIC_LIGHTS: { action: "minimize" | "maximize" | "close"; label: string
   { action: "close", label: "Close window", color: "#fb7185" },
 ];
 
-/** Google Workspace / Google web apps that expose the One-Bar multi-account
- * switcher. On these hosts the TopBar renders a native "Accounts" pill that
- * performs YouTube-style SAME-TAB account switching (`/u/<n>/` path rewrite),
- * because Gmail/Drive embed the switcher in a hardened cross-origin
- * `ogs.google.com` iframe whose sandbox strips popups and top-navigation. */
-const GOOGLE_WORKSPACE_HOSTS = [
-  "mail.google.com",
-  "drive.google.com",
-  "docs.google.com",
-  "sheets.google.com",
-  "slides.google.com",
-  "calendar.google.com",
-  "keep.google.com",
-  "meet.google.com",
-  "photos.google.com",
-];
-
-export function isGoogleWorkspaceUrl(url: string): boolean {
-  try {
-    const parsed = new URL(url);
-    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return false;
-    return GOOGLE_WORKSPACE_HOSTS.includes(parsed.hostname.toLowerCase());
-  } catch {
-    return false;
-  }
-}
-
-/** Current Google multi-login slot (`/u/<n>/`), defaulting to 0. */
-export function getGoogleAccountSlot(url: string): number {
-  const match = url.match(/\/u\/(\d+)/);
-  return match ? Number(match[1]) : 0;
-}
-
-/** Mirrors Rust `rewrite_google_account_slot_url`: rewrites `/u/<n>` to
- * `/u/<slot>`, or inserts `/u/<slot>/` after the app segment when the URL
- * has no slot yet. Only http(s) *.google.com URLs are accepted. */
-export function rewriteGoogleAccountSlotUrl(url: string, slot: number): string | null {
-  if (!Number.isInteger(slot) || slot < 0 || slot > 9) return null;
-  let parsed: URL;
-  try {
-    parsed = new URL(url);
-  } catch {
-    return null;
-  }
-  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
-  const host = parsed.hostname.toLowerCase();
-  if (host !== "google.com" && !host.endsWith(".google.com")) return null;
-  const trailing = parsed.pathname.endsWith("/");
-  let segments = parsed.pathname.split("/").filter((segment) => segment.length > 0);
-  let replaced = false;
-  for (let i = 0; i < segments.length - 1; i++) {
-    if (segments[i] === "u" && /^\d+$/.test(segments[i + 1])) {
-      segments[i + 1] = String(slot);
-      replaced = true;
-      break;
-    }
-  }
-  if (!replaced) {
-    const knownAppSegments = [
-      "mail", "drive", "docs", "sheets", "slides", "calendar", "keep", "meet", "photos",
-    ];
-    const prefix = host === "mail.google.com" ? "mail" : host === "drive.google.com" ? "drive" : "";
-    const first = segments[0] ?? "";
-    const app = knownAppSegments.includes(first) ? first : prefix;
-    const inserted: string[] = [];
-    if (app) inserted.push(app);
-    inserted.push("u", String(slot));
-    segments = [...inserted, ...segments];
-  }
-  let newPath = "/" + segments.join("/");
-  if (trailing && !newPath.endsWith("/")) newPath += "/";
-  parsed.pathname = newPath;
-  return parsed.toString();
-}
-
-/** Builds Google's same-tab multi-account URLs - the exact `continue=`
- * round-trip YouTube uses when adding or re-authenticating an account. */
-export function buildGoogleAuthContinueUrl(
-  kind: "AddSession" | "AccountChooser",
-  url: string,
-): string {
-  return `https://accounts.google.com/${kind}?continue=${encodeURIComponent(url)}`;
-}
-
 export function TopBar({
   snap,
   onRefresh,
@@ -186,6 +112,8 @@ export function TopBar({
   onShieldStatusChange,
   shieldOpen,
   onShieldPopoverToggle,
+  updateOpen = false,
+  onUpdatePopoverToggle,
   workMode,
   onToggleWorkMode,
   downloads = [],
@@ -212,9 +140,14 @@ export function TopBar({
   const accountsBtnRef = useRef<HTMLButtonElement>(null);
   const accountsPanelRef = useRef<HTMLDivElement>(null);
   const [splitOpen, setSplitOpen] = useState(false);
+  const [shieldAnchor, setShieldAnchor] = useState<PopoverAnchor>({ top: 48, right: 12 });
+  const [splitAnchor, setSplitAnchor] = useState<PopoverAnchor>({ top: 48, right: 12 });
+  const [downloadsAnchor, setDownloadsAnchor] = useState<PopoverAnchor>({ top: 48, right: 12 });
+  const [accountsAnchor, setAccountsAnchor] = useState<PopoverAnchor>({ top: 48, right: 12 });
+  const [extensionsAnchor, setExtensionsAnchor] = useState<PopoverAnchor>({ top: 48, right: 12 });
   // WebView2 native CanGoBack/CanGoForward for the active tab (SPA-aware on
   // YouTube/Shorts); `null` fields mean "unknown" and keep buttons enabled.
-  const [historyState, setHistoryState] = useState<HistoryState | null>(null);
+  const [historyEntry, setHistoryEntry] = useState<{ tabId: string; state: HistoryState | null } | null>(null);
   const activeDownloads = downloads.filter((download) => download.status === "in_progress").length;
   // Live native DownloadOperation progress drives the button ring; the
   // completed phase keeps a brief green bounce before App clears it.
@@ -230,6 +163,7 @@ export function TopBar({
   const activeUrl = activeTab?.url ?? "";
   const startSurface = isStartUrl(activeUrl);
   const activeDomain = startSurface ? "" : getHost(activeUrl);
+  const historyState = historyEntry && historyEntry.tabId === snap?.active_tab_id ? historyEntry.state : null;
   // Native Google account switcher: shown on Google Workspace hosts only.
   const isGoogleWorkspace = isGoogleWorkspaceUrl(activeUrl);
   const googleAccountSlot = getGoogleAccountSlot(activeUrl);
@@ -331,7 +265,7 @@ export function TopBar({
     setSplitOpen(false);
   }, [onShieldPopoverToggle, onDownloadsPopoverToggle, onExtensionsPopoverToggle, onAccountsPopoverToggle]);
 
-  const anchorFor = (el: HTMLElement | null): { top: number; right: number } => {
+  const anchorFor = (el: HTMLElement | null): PopoverAnchor => {
     if (!el) return { top: 48, right: 12 };
     const rect = el.getBoundingClientRect();
     return {
@@ -340,7 +274,7 @@ export function TopBar({
     };
   };
 
-  const panelStyle = (anchor: { top: number; right: number }): React.CSSProperties => ({
+  const panelStyle = (anchor: PopoverAnchor): React.CSSProperties => ({
     position: "fixed",
     top: anchor.top,
     right: anchor.right,
@@ -348,6 +282,36 @@ export function TopBar({
     overflowY: "auto",
     zIndex: 50,
   });
+
+  const toggleShieldPopover = () => {
+    const nextOpen = !shieldOpen;
+    if (nextOpen) setShieldAnchor(anchorFor(shieldBtnRef.current));
+    onShieldPopoverToggle(nextOpen);
+  };
+  const toggleSplitPopover = () => {
+    const nextOpen = !splitOpen;
+    if (nextOpen) setSplitAnchor(anchorFor(splitBtnRef.current));
+    setSplitOpen(nextOpen);
+  };
+  const toggleDownloadsPopover = () => {
+    const nextOpen = !downloadsOpen;
+    if (nextOpen) setDownloadsAnchor(anchorFor(downloadsBtnRef.current));
+    onDownloadsPopoverToggle?.(nextOpen);
+  };
+  const toggleAccountsPopover = () => {
+    const nextOpen = !accountsOpen;
+    if (nextOpen) setAccountsAnchor(anchorFor(accountsBtnRef.current));
+    onAccountsPopoverToggle?.(nextOpen);
+  };
+  const toggleExtensionsPopover = () => {
+    const nextOpen = !extensionsOpen;
+    if (nextOpen) setExtensionsAnchor(anchorFor(extensionsBtnRef.current));
+    onExtensionsPopoverToggle?.(nextOpen);
+  };
+  const showShieldPopover = () => {
+    setShieldAnchor(anchorFor(shieldBtnRef.current));
+    onShieldPopoverToggle(true);
+  };
 
   useEffect(() => {
     if (!anyPopoverOpen) return;
@@ -387,22 +351,22 @@ export function TopBar({
   // WebView2 `HistoryChanged` event (fires for `pushState` entries too).
   useEffect(() => {
     const tabId = snap?.active_tab_id;
-    if (!tabId || !HAS_TAURI) {
-      setHistoryState(null);
-      return;
-    }
+    if (!tabId || !HAS_TAURI) return;
     let cancelled = false;
     invoke<HistoryState>("get_history_state", { tabId })
       .then((state) => {
-        if (!cancelled) setHistoryState(state);
+        if (!cancelled) setHistoryEntry({ tabId, state });
       })
-      .catch(() => setHistoryState(null));
+      .catch(() => setHistoryEntry({ tabId, state: null }));
     let unlistenFn: (() => void) | undefined;
     listen<HistoryChangedPayload>("parikaram://history-changed", (event) => {
       if (event.payload.tabId !== tabId) return;
-      setHistoryState({
-        canGoBack: event.payload.canGoBack,
-        canGoForward: event.payload.canGoForward,
+      setHistoryEntry({
+        tabId,
+        state: {
+          canGoBack: event.payload.canGoBack,
+          canGoForward: event.payload.canGoForward,
+        },
       });
     })
       .then((fn) => {
@@ -539,7 +503,7 @@ export function TopBar({
         {isGoogleWorkspace && hasActiveTab && (
           <button
             ref={accountsBtnRef}
-            onClick={() => onAccountsPopoverToggle?.(!accountsOpen)}
+            onClick={toggleAccountsPopover}
             aria-expanded={accountsOpen}
             aria-haspopup="menu"
             aria-label={`Google accounts, active account ${googleAccountSlot + 1}`}
@@ -559,7 +523,7 @@ export function TopBar({
             ref={accountsPanelRef}
             role="menu"
             aria-label="Google accounts"
-            style={panelStyle(anchorFor(accountsBtnRef.current))}
+            style={panelStyle(accountsAnchor)}
             className="glass animate-rise edge-light w-72 bg-[var(--glass-strong)] p-1.5"
           >
             <div className="flex items-center justify-between border-b border-[var(--stroke-soft)] px-2 py-1.5">
@@ -633,7 +597,7 @@ export function TopBar({
 
         <button
           ref={shieldBtnRef}
-          onClick={() => onShieldPopoverToggle(!shieldOpen)}
+          onClick={toggleShieldPopover}
           aria-expanded={shieldOpen}
           aria-haspopup="dialog"
           aria-label={showShield ? `Shields up, ${totalBlocked} blocked` : "Shields paused"}
@@ -651,7 +615,7 @@ export function TopBar({
             ref={shieldPanelRef}
             role="dialog"
             aria-label="Shields"
-            style={panelStyle(anchorFor(shieldBtnRef.current))}
+            style={panelStyle(shieldAnchor)}
             className="glass animate-rise edge-light w-80 bg-[var(--glass-strong)]"
           >
             <div className="flex items-center justify-between border-b border-[var(--stroke-soft)] px-3.5 py-2.5">
@@ -751,7 +715,7 @@ export function TopBar({
         <span className="relative flex" style={noDrag}>
           <button
             ref={splitBtnRef}
-            onClick={() => setSplitOpen((p) => !p)}
+            onClick={toggleSplitPopover}
             aria-label="Split view layout"
             aria-expanded={splitOpen}
             aria-haspopup="menu"
@@ -771,7 +735,7 @@ export function TopBar({
               ref={splitPanelRef}
               role="menu"
               aria-label="Split layout"
-              style={panelStyle(anchorFor(splitBtnRef.current))}
+              style={panelStyle(splitAnchor)}
               className="glass animate-rise edge-light w-44 bg-[var(--glass-strong)] p-1"
             >
               {snap?.split_tab_id ? (
@@ -850,7 +814,7 @@ export function TopBar({
         <span ref={downloadsPanelRef}>
           <button
             ref={downloadsBtnRef}
-            onClick={() => onDownloadsPopoverToggle?.(!downloadsOpen)}
+            onClick={toggleDownloadsPopover}
             aria-expanded={downloadsOpen}
             aria-haspopup="dialog"
             aria-label={
@@ -925,10 +889,12 @@ export function TopBar({
               downloads={downloads}
               onRefresh={() => onDownloadsRefresh?.()}
               progress={liveDownload}
-              anchorStyle={panelStyle(anchorFor(downloadsBtnRef.current))}
+              anchorStyle={panelStyle(downloadsAnchor)}
             />
           )}
         </span>
+
+        <UpdateIndicator open={updateOpen} onOpenChange={onUpdatePopoverToggle} />
 
         {onToggleAiSidebar && (
           <button
@@ -944,7 +910,7 @@ export function TopBar({
 
         <button
           ref={extensionsBtnRef}
-          onClick={() => onExtensionsPopoverToggle?.(!extensionsOpen)}
+          onClick={toggleExtensionsPopover}
           aria-expanded={extensionsOpen}
           aria-haspopup="dialog"
           aria-label="Extensions"
@@ -959,7 +925,7 @@ export function TopBar({
             ref={extensionsPanelRef}
             role="dialog"
             aria-label="Extensions"
-            style={panelStyle(anchorFor(extensionsBtnRef.current))}
+            style={panelStyle(extensionsAnchor)}
             className="glass animate-rise w-64 bg-[var(--glass-strong)] p-3.5"
           >
             <div className="flex items-center justify-between">
@@ -975,7 +941,7 @@ export function TopBar({
             <button
               onClick={() => {
                 onExtensionsPopoverToggle?.(false);
-                onShieldPopoverToggle(true);
+                showShieldPopover();
               }}
               className="btn-soft mt-2.5 w-full"
             >

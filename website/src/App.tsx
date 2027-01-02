@@ -1,4 +1,5 @@
 import { StarfieldCanvas } from "./components/StarfieldCanvas";
+import { UpdateDemo } from "./UpdateDemo";
 import { Navbar } from "./components/Navbar";
 import { HeroShowcase } from "./components/HeroShowcase";
 import { OrbitalModelWheel } from "./components/OrbitalModelWheel";
@@ -15,6 +16,10 @@ import {
 } from "./components/FeatureSections";
 
 export default function App() {
+  if (window.location.pathname.replace(/\/$/, "") === "/update-demo") {
+    return <UpdateDemo />;
+  }
+
   return (
     <div className="relative min-h-screen">
       {/* Cosmic backdrop: nebula glows + twinkling starfield canvas */}

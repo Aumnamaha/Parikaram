@@ -13,6 +13,7 @@ import { ViewportHost } from "./components/ViewportHost";
 import { BookmarksBar } from "./components/BookmarksBar";
 import { WorkspaceDrawer } from "./components/WorkspaceDrawer";
 import { AiSidebar } from "./components/AiSidebar";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { WorkCanvas } from "./components/WorkCanvas";
 import { START_URL, isStartUrl } from "./lib/start-page";
 import { applyTheme, auraForSpace, readStoredTheme, type ThemeId } from "./lib/theme";
@@ -86,6 +87,7 @@ function App() {
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [windowActive, setWindowActive] = useState(true);
   const [shieldPopoverOpen, setShieldPopoverOpen] = useState(false);
+  const [updatePopoverOpen, setUpdatePopoverOpen] = useState(false);
   // Extensions popover lives here (not inside TopBar) so it can join the
   // overlay-hidden coordination: while it is open the native child webviews
   // are hidden, letting the shell's outside-click backdrop catch every click.
@@ -214,7 +216,7 @@ function App() {
     // auto-open the Download Manager popover (overlayHidden hides the
     // webviews behind it); started/completed carry `autoOpen: true`.
     const timers: number[] = [];
-    void Promise.all([
+    const registrations = [
       listen("download:started", () => void refreshDownloads()),
       listen("download:finished", () => void refreshDownloads()),
       listen<DownloadProgressPayload>("parikaram://download-updated", (event) => {
@@ -237,12 +239,13 @@ function App() {
           );
         }
       }),
-    ])
-      .then((handles) => {
-        if (disposed) handles.forEach((off) => off());
-        else unlisteners.push(...handles);
-      })
-      .catch((e) => console.error("Failed to watch downloads:", e));
+    ];
+    for (const registration of registrations) {
+      void registration.then((off) => {
+        if (disposed) off();
+        else unlisteners.push(off);
+      }).catch((error) => console.error("Failed to watch downloads:", error));
+    }
     return () => {
       disposed = true;
       timers.forEach((timer) => window.clearTimeout(timer));
@@ -260,7 +263,7 @@ function App() {
     void listen("parikaram://tabs-updated", () => void refreshTabs()).then((off) => {
       if (disposed) off();
       else unlisten = off;
-    });
+    }).catch((error) => console.error("Failed to watch tab updates:", error));
     return () => {
       disposed = true;
       unlisten?.();
@@ -285,7 +288,7 @@ function App() {
     }).then((off) => {
       if (disposed) off();
       else unlisten = off;
-    });
+    }).catch((error) => console.error("Failed to watch fullscreen changes:", error));
     return () => {
       disposed = true;
       unlisten?.();
@@ -518,7 +521,16 @@ function App() {
 
   // Single source of truth for whether native child webviews must be hidden.
   // The spatial start canvas is React-only, so it needs the webviews out of the way.
-  const overlayHidden = workMode || commandPaletteOpen || shieldPopoverOpen || downloadsOpen || extensionsPopoverOpen || accountsPopoverOpen || startSurface || aboutOpen;
+  const overlayHidden =
+    workMode ||
+    commandPaletteOpen ||
+    shieldPopoverOpen ||
+    updatePopoverOpen ||
+    downloadsOpen ||
+    extensionsPopoverOpen ||
+    accountsPopoverOpen ||
+    startSurface ||
+    aboutOpen;
   // Native fullscreen hides all browser chrome; Zen mode hides it too but
   // keeps the windowed frame.
   const chromeHidden = zenMode || isFullscreen;
@@ -548,6 +560,10 @@ function App() {
         }
         if (shieldPopoverOpen) {
           setShieldPopoverOpen(false);
+          return;
+        }
+        if (updatePopoverOpen) {
+          setUpdatePopoverOpen(false);
           return;
         }
         if (downloadsOpen) {
@@ -671,6 +687,7 @@ function App() {
     aboutOpen,
     commandPaletteOpen,
     shieldPopoverOpen,
+    updatePopoverOpen,
     downloadsOpen,
     extensionsPopoverOpen,
     drawerOpen,
@@ -729,6 +746,8 @@ function App() {
             onShieldStatusChange={setShieldStatus}
             shieldOpen={shieldPopoverOpen}
             onShieldPopoverToggle={setShieldPopoverOpen}
+            updateOpen={updatePopoverOpen}
+            onUpdatePopoverToggle={setUpdatePopoverOpen}
             workMode={workMode}
             onToggleWorkMode={() => setWorkMode((p) => !p)}
             downloads={downloads}
@@ -804,7 +823,9 @@ function App() {
                   )}
 
                   {aiSidebarOpen && (
-                    <AiSidebar snap={snap} onClose={() => setAiSidebarOpen(false)} onRefresh={refreshTabs} />
+                    <ErrorBoundary name="Neural panel" onClose={() => setAiSidebarOpen(false)}>
+                      <AiSidebar snap={snap} onClose={() => setAiSidebarOpen(false)} onRefresh={refreshTabs} />
+                    </ErrorBoundary>
                   )}
                 </>
               )}

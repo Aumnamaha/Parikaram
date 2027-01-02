@@ -33,6 +33,19 @@ fn get_app_info() -> Value {
     })
 }
 
+/// Opens an http(s) URL in the system default browser. The main shell window
+/// denies native popups, so `target="_blank"` links never open there.
+#[tauri::command]
+#[allow(deprecated)] // tauri-plugin-shell open() is used intentionally until opener plugin migration.
+fn open_external_url(app: tauri::AppHandle, url: String) -> Result<(), String> {
+    use tauri_plugin_shell::ShellExt;
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return Err("Only http/https URLs can be opened".to_string());
+    }
+    app.shell().open(trimmed, None).map_err(|e| e.to_string())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     eprintln!("[boot] parikaram::run() starting");
@@ -168,6 +181,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_app_info,
+            open_external_url,
             // Browser commands
             browser::list_tabs,
             browser::create_space,

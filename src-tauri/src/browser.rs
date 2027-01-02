@@ -208,11 +208,9 @@ pub fn is_openable_tab_url(url: &str) -> bool {
 }
 
 /// Auth/sign-in popup hosts (Google account chooser, One-Bar switcher,
-/// OAuth flows). Parikaram never detaches these into native popups: child
-/// webviews have no browser popup shell, so `NewWindowResponse::Allow`
-/// would orphan the flow. The predicate now drives diagnostics and the
-/// iframe-escape policy only - every such URL is routed to a visible
-/// foreground tab sharing the profile cookie jar (see `decide_new_window`).
+/// OAuth flows). Parikaram keeps these as visible foreground tabs sharing the
+/// profile cookie jar. GitHub OAuth popups are the exception and stay real
+/// popup windows (see `should_open_popup_window`).
 fn is_auth_popup_url(url: &tauri::Url) -> bool {
     let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
     let path = url.path().to_ascii_lowercase();
@@ -261,74 +259,6 @@ fn is_google_auth_frame_escape_url(url: &str) -> bool {
     .any(|prefix| path.starts_with(prefix))
 }
 
-/// Rewrites the Google multi-login slot segment (`/u/<n>/`) of `url` to
-/// `slot`, inserting `/u/<slot>/` after the app segment when the URL has no
-/// slot yet - the same same-tab account switch YouTube performs via its
-/// top-level `/u/<n>/` links. Only http(s) `*.google.com` URLs are accepted;
-/// everything else (including out-of-range slots) is rejected.
-pub fn rewrite_google_account_slot_url(url: &str, slot: usize) -> Option<String> {
-    if slot > 9 {
-        return None;
-    }
-    let mut parsed = tauri::Url::parse(url).ok()?;
-    if parsed.scheme() != "http" && parsed.scheme() != "https" {
-        return None;
-    }
-    let host = parsed.host_str()?.to_ascii_lowercase();
-    if host != "google.com" && !host.ends_with(".google.com") {
-        return None;
-    }
-    let path = parsed.path();
-    let trailing = path.ends_with('/');
-    let mut segments: Vec<String> = path
-        .split('/')
-        .filter(|segment| !segment.is_empty())
-        .map(str::to_string)
-        .collect();
-    let mut replaced = false;
-    for i in 0..segments.len().saturating_sub(1) {
-        if segments[i] == "u"
-            && !segments[i + 1].is_empty()
-            && segments[i + 1].chars().all(|c| c.is_ascii_digit())
-        {
-            segments[i + 1] = slot.to_string();
-            replaced = true;
-            break;
-        }
-    }
-    if !replaced {
-        const KNOWN_APP_SEGMENTS: [&str; 9] = [
-            "mail", "drive", "docs", "sheets", "slides", "calendar", "keep", "meet", "photos",
-        ];
-        let prefix = if host == "mail.google.com" {
-            "mail"
-        } else if host == "drive.google.com" {
-            "drive"
-        } else {
-            ""
-        };
-        let app = segments
-            .first()
-            .filter(|first| KNOWN_APP_SEGMENTS.contains(&first.as_str()))
-            .cloned()
-            .unwrap_or_else(|| prefix.to_string());
-        let mut inserted: Vec<String> = Vec::new();
-        if !app.is_empty() {
-            inserted.push(app);
-        }
-        inserted.push("u".to_string());
-        inserted.push(slot.to_string());
-        inserted.extend(segments);
-        segments = inserted;
-    }
-    let mut new_path = format!("/{}", segments.join("/"));
-    if trailing && !new_path.ends_with('/') {
-        new_path.push('/');
-    }
-    parsed.set_path(&new_path);
-    Some(parsed.as_str().to_string())
-}
-
 /// Pure routing policy behind both `.on_new_window` closures. WebView2
 /// `NewWindowRequested` popups are NEVER `Allow`ed: Parikaram's webviews are
 /// child controls without a browser-chrome popup shell, so an unhandled
@@ -350,6 +280,257 @@ fn decide_new_window(url: &str) -> NewWindowDecision {
     } else {
         NewWindowDecision::Drop
     }
+}
+
+/// True for GitHub sign-in and GitHub App install pages. A site such as Arena
+/// opens these in a popup and waits for the callback to message `window.opener`
+/// (and close the popup), so they must stay real popup windows.
+fn is_github_popup_url(url: &tauri::Url) -> bool {
+    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    let path = url.path().to_ascii_lowercase();
+    host == "github.com"
+        && (path.starts_with("/login")
+            || path.starts_with("/apps")
+            || path.starts_with("/sessions")
+            || path.starts_with("/signup"))
+}
+
+/// Decides whether a new-window request should open as a real popup window
+/// instead of a Parikaram tab. Google/Microsoft account popups keep the
+/// existing foreground-tab flow; GitHub OAuth / app install and scripted
+/// `window.open` popups with an explicit size or position get a real popup so
+/// `window.opener`, `postMessage` and `window.close()` keep working.
+fn should_open_popup_window(url: &str, has_explicit_features: bool) -> bool {
+    if !is_openable_tab_url(url) {
+        return false;
+    }
+    let Ok(parsed) = tauri::Url::parse(url) else {
+        return false;
+    };
+    if is_github_popup_url(&parsed) {
+        return true;
+    }
+    if is_auth_popup_url(&parsed) {
+        return false;
+    }
+    has_explicit_features
+}
+
+/// One popup request waiting for wry's deferred `on_new_window` callback.
+/// The direct WebView2 handler records it and then leaves the event unhandled
+/// so wry can create the real popup window (`NewWindowResponse::Create`).
+/// A watchdog removes it after [`POPUP_HANDOFF_TIMEOUT`] and opens a tab if
+/// wry never claimed it, so a dropped event is never a silent failure.
+#[cfg(desktop)]
+struct PendingPopup {
+    id: u64,
+    url: String,
+}
+
+#[cfg(desktop)]
+static PENDING_POPUPS: Mutex<Vec<PendingPopup>> = Mutex::new(Vec::new());
+/// Popup URLs whose tab fallback already opened. Wry's late callback checks
+/// this list so the user never gets both a popup and a tab.
+#[cfg(desktop)]
+static POPUP_FALLBACKS: Mutex<Vec<(String, std::time::Instant)>> = Mutex::new(Vec::new());
+#[cfg(desktop)]
+static POPUP_REQUEST_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+#[cfg(desktop)]
+const POPUP_HANDOFF_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
+#[cfg(desktop)]
+const POPUP_FALLBACK_WINDOW: std::time::Duration = std::time::Duration::from_millis(5000);
+
+// The WebView2 event args for popups still waiting for wry's deferred
+// callback. Kept in UI-thread local storage because COM interfaces are not
+// `Send`; the watchdog only touches them after hopping back to that thread.
+#[cfg(windows)]
+thread_local! {
+    static PENDING_POPUP_ARGS: std::cell::RefCell<
+        Vec<(u64, webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2NewWindowRequestedEventArgs)>,
+    > = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(windows)]
+fn drop_pending_popup_args(id: u64) {
+    PENDING_POPUP_ARGS.with(|slot| {
+        slot.borrow_mut().retain(|(entry_id, _)| *entry_id != id);
+    });
+}
+
+/// Records a popup request from the direct handler and returns its id.
+#[cfg(desktop)]
+fn register_pending_popup(url: &str) -> u64 {
+    let id = POPUP_REQUEST_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Ok(mut list) = PENDING_POPUPS.lock() {
+        list.push(PendingPopup {
+            id,
+            url: url.to_string(),
+        });
+    }
+    id
+}
+
+/// Claims the oldest pending request for `url` when wry takes over. Returns
+/// its id so the watchdog will not fire and the UI-thread args are dropped.
+#[cfg(desktop)]
+fn claim_pending_popup(url: &str) -> Option<u64> {
+    let mut list = PENDING_POPUPS.lock().ok()?;
+    let index = list.iter().position(|entry| entry.url == url)?;
+    Some(list.remove(index).id)
+}
+
+/// Removes a specific pending request. Returns true when the watchdog caught
+/// it before wry claimed it, which means the fallback tab must open.
+#[cfg(desktop)]
+fn release_pending_popup(id: u64) -> bool {
+    let Ok(mut list) = PENDING_POPUPS.lock() else {
+        return false;
+    };
+    let before = list.len();
+    list.retain(|entry| entry.id != id);
+    list.len() != before
+}
+
+/// Marks that the tab fallback already opened for `url`.
+#[cfg(desktop)]
+fn mark_popup_fallback(url: &str) {
+    let now = std::time::Instant::now();
+    if let Ok(mut list) = POPUP_FALLBACKS.lock() {
+        list.retain(|(_, at)| now.saturating_duration_since(*at) < POPUP_FALLBACK_WINDOW);
+        list.push((url.to_string(), now));
+    }
+}
+
+/// True when the tab fallback already opened for `url`.
+#[cfg(desktop)]
+fn take_popup_fallback(url: &str) -> bool {
+    let Ok(mut list) = POPUP_FALLBACKS.lock() else {
+        return false;
+    };
+    let now = std::time::Instant::now();
+    list.retain(|(_, at)| now.saturating_duration_since(*at) < POPUP_FALLBACK_WINDOW);
+    let index = list.iter().position(|(pending, _)| pending == url);
+    if let Some(index) = index {
+        list.remove(index);
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(desktop)]
+const POPUP_CLOSE_SCHEME: &str = "parikaram-popup-close";
+
+/// Init script for popup windows. wry handles JS `window.close()` by destroying
+/// only the child WebView container, which leaves the Tauri window open and
+/// blank. Send a private-scheme navigation instead; the popup's navigation
+/// handler closes the whole window, which GitHub OAuth completion relies on.
+#[cfg(desktop)]
+const POPUP_CLOSE_SCRIPT: &str = r#"(function () {
+  var nativeClose = window.close ? window.close.bind(window) : null;
+  window.close = function () {
+    try {
+      window.location.href = 'parikaram-popup-close://close';
+      return;
+    } catch (_) {}
+    if (nativeClose) nativeClose();
+  };
+})();"#;
+
+/// Opens the tab fallback once for a popup URL whose window could not be
+/// created (or whose handoff to wry timed out).
+#[cfg(desktop)]
+fn open_popup_tab_fallback(app: &AppHandle, url: &str) {
+    if !is_openable_tab_url(url) {
+        return;
+    }
+    eprintln!("[new-window] popup fallback -> foreground tab: {url}");
+    mark_popup_fallback(url);
+    schedule_open_url_in_new_tab(app, url.to_string());
+}
+
+/// Creates the response for every `on_new_window` request: a real popup window
+/// for `should_open_popup_window` URLs, otherwise a foreground Parikaram tab.
+/// Runs inside wry's deferred NewWindowRequested handler, which is the one
+/// place Tauri allows building a window for `NewWindowResponse::Create`.
+#[cfg(desktop)]
+fn open_new_window_response(
+    app: &AppHandle,
+    url: tauri::Url,
+    features: tauri::webview::NewWindowFeatures,
+) -> tauri::webview::NewWindowResponse<tauri::Wry> {
+    use tauri::webview::NewWindowResponse;
+
+    // The watchdog already opened a tab fallback for this request; do not
+    // open a second window if wry's callback arrives late.
+    if take_popup_fallback(url.as_str()) {
+        eprintln!("[new-window] fallback tab already opened; skipping duplicate popup: {url}");
+        return NewWindowResponse::Deny;
+    }
+    let has_explicit_features = features.position().is_some() || features.size().is_some();
+    if should_open_popup_window(url.as_str(), has_explicit_features) {
+        // Claim the direct handler's pending request so its watchdog stays
+        // quiet, and keep exactly one owner for this popup event.
+        if let Some(_popup_id) = claim_pending_popup(url.as_str()) {
+            #[cfg(windows)]
+            drop_pending_popup_args(_popup_id);
+        }
+        let profile_id = app
+            .try_state::<crate::store::StoreState>()
+            .map(|store| store.active_profile_id())
+            .unwrap_or_else(|| "default".to_string());
+        let label = format!("popup-{}", uuid::Uuid::new_v4());
+        let title = url
+            .host_str()
+            .map(|host| host.trim_start_matches("www.").to_string())
+            .unwrap_or_else(|| "Parikaram".to_string());
+        let popup_size = features.size();
+        let close_label = label.clone();
+        let close_app = app.clone();
+        let mut builder =
+            tauri::WebviewWindowBuilder::new(app, &label, tauri::WebviewUrl::External(url.clone()))
+                .title(title)
+                .initialization_script(POPUP_CLOSE_SCRIPT)
+                .on_navigation(move |navigation_url| {
+                    if navigation_url.scheme() == POPUP_CLOSE_SCHEME {
+                        let app = close_app.clone();
+                        let label = close_label.clone();
+                        std::mem::drop(tauri::async_runtime::spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                            let app_for_main = app.clone();
+                            let _ = app.run_on_main_thread(move || {
+                                if let Some(window) = app_for_main.get_webview_window(&label) {
+                                    let _ = window.close();
+                                }
+                            });
+                        }));
+                        return false;
+                    }
+                    true
+                })
+                .window_features(features);
+        // Some sites pass a tiny or zero popup size; fall back to a usable
+        // window so the OAuth page is never invisible.
+        if popup_size.is_none_or(|size| size.width < 200.0 || size.height < 200.0) {
+            builder = builder.inner_size(520.0, 720.0);
+        }
+        if let Ok(directory) = ensure_profile_data_dir(app, &profile_id) {
+            builder = builder.data_directory(directory);
+        }
+        match builder.build() {
+            Ok(window) => return NewWindowResponse::Create { window },
+            Err(error) => {
+                eprintln!("[popup] failed to create popup window: {error}");
+                // Fallback: a failed popup must still open a visible tab.
+                open_popup_tab_fallback(app, url.as_str());
+                return NewWindowResponse::Deny;
+            }
+        }
+    }
+    if decide_new_window(url.as_str()) == NewWindowDecision::ForegroundTab {
+        schedule_open_url_in_new_tab(app, url.to_string());
+    }
+    NewWindowResponse::Deny
 }
 
 /// Disables WebView2 Tracking Prevention on a freshly created child
@@ -415,11 +596,26 @@ pub fn sanitize_profile_id(profile_id: &str) -> String {
     }
 }
 
-pub fn profiles_root(app: &AppHandle) -> std::path::PathBuf {
+#[derive(Debug)]
+pub struct ProfileStorageError(String);
+
+impl std::fmt::Display for ProfileStorageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Profile storage unavailable: {}", self.0)
+    }
+}
+
+impl std::error::Error for ProfileStorageError {}
+
+pub fn profiles_root(app: &AppHandle) -> Result<std::path::PathBuf, ProfileStorageError> {
     app.path()
         .app_data_dir()
-        .unwrap_or_else(|_| std::env::temp_dir().join("parikaram"))
-        .join(PROFILES_DIR)
+        .map(|path| path.join(PROFILES_DIR))
+        .map_err(|error| {
+            ProfileStorageError(format!(
+                "cannot resolve application data directory: {error}"
+            ))
+        })
 }
 
 /// Pure path resolution, kept free of the app handle so it can be tested.
@@ -427,18 +623,22 @@ pub fn profile_dir_in(root: &std::path::Path, profile_id: &str) -> std::path::Pa
     root.join(sanitize_profile_id(profile_id))
 }
 
-/// Creates the profile's storage folder on first use. Every child webview of the
-/// profile receives it as its `data_directory`, so cookies, localStorage and
-/// IndexedDB stay inside one profile and never leak into another.
+fn ensure_profile_dir_in(
+    root: &std::path::Path,
+    profile_id: &str,
+) -> Result<std::path::PathBuf, ProfileStorageError> {
+    let directory = profile_dir_in(root, profile_id);
+    std::fs::create_dir_all(&directory).map_err(|error| {
+        ProfileStorageError(format!("cannot create {}: {error}", directory.display()))
+    })?;
+    Ok(directory)
+}
+
 pub fn ensure_profile_data_dir(
     app: &AppHandle,
     profile_id: &str,
-) -> Result<std::path::PathBuf, String> {
-    let root = profiles_root(app);
-    std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-    let directory = profile_dir_in(&root, profile_id);
-    std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
-    Ok(directory)
+) -> Result<std::path::PathBuf, ProfileStorageError> {
+    ensure_profile_dir_in(&profiles_root(app)?, profile_id)
 }
 
 pub struct BrowserInner {
@@ -1043,7 +1243,10 @@ pub fn open_url_in_new_tab_from_webview(app: &AppHandle, url: String) {
         persist_workspace(&store, &state).ok();
     }
     let snap = state.snapshot();
-    sync_native_webviews(app, &snap);
+    if let Err(error) = sync_native_webviews(app, &snap) {
+        eprintln!("[new-tab] {error}");
+        return;
+    }
     // The React shell listens for this event to refresh its tab bar at once.
     let _ = app.emit("parikaram://tabs-updated", &snap);
 }
@@ -1238,7 +1441,9 @@ pub fn apply_fullscreen_state(app: &AppHandle, fullscreen: bool) {
     }
     let snap = state.snapshot();
     #[cfg(desktop)]
-    sync_native_webviews(app, &snap);
+    if let Err(error) = sync_native_webviews(app, &snap) {
+        eprintln!("[fullscreen] {error}");
+    }
     use tauri::Emitter;
     let _ = app.emit("parikaram://fullscreen-changed", fullscreen);
 }
@@ -1517,51 +1722,36 @@ const SHORTS_SPACEBAR_INIT_SCRIPT: &str = r##"
   );
 })();"##;
 
-/// Escapes Google account-switcher auth flows out of hidden cross-origin
-/// iframes. The One-Bar widget on `mail.google.com` / `drive.google.com`
-/// (served from `ogs.google.com`) renders the "Sign in" / "Add another
-/// account" targets (`accounts.google.com/AddSession`, `AccountChooser`,
-/// `ServiceLogin`, â€¦) inside hidden iframes: no `NewWindowRequested` ever
-/// fires for them, so the sign-in UI is invisible and multi-account login
-/// silently fails. Escape layers - all IPC goes through the WebView2
-/// `WebMessageReceived` bridge (`window.chrome.webview.postMessage` exists
-/// in EVERY frame, including cross-origin sandboxed `ogs.google.com` iframes,
-/// even with `withGlobalTauri: false`; `__TAURI_INTERNALS__` is only an
-/// availability-checked fallback):
-/// 0. on top-level `*.google.com` pages (mail / drive / calendar / docs),
-///    `window.open` and `HTMLAnchorElement.prototype.click` are wrapped so
-///    programmatic auth-host opens go through the bridge to a visible
-///    foreground tab (native `NewWindowRequested` handling is kept as the
-///    fallback when the bridge is unavailable), and sandboxed
-///    `ogs.google.com` switcher iframes missing `allow-popups` get the token
-///    repaired at runtime;
-/// 1. an iframe that itself navigated to an `accounts.google.com` auth URL
-///    re-requests it via the bridge (fallback: plain `window.open`), so it
-///    opens as a visible foreground tab;
-/// 2. inside `ogs.google.com` / `accounts.google.com` switcher frames,
-///    capture-phase clicks, `window.open` and detached-anchor clicks on
-///    auth/switcher hosts (or any `target="_blank"`) are bridged straight to
-///    the host via `sendOpenNewTab`; a click is only swallowed once the
-///    bridge actually delivered the URL. Top-frame navigation is NEVER used
-///    in these sandboxed frames (they lack `allow-top-navigation`, so a
-///    cross-origin top navigation throws a `SecurityError`);
-/// 3. `<form target="_blank">` submits aimed at `accounts.google.com` are
-///    retargeted to `_top` so `AddSession` / `AccountChooser` navigate
-///    visibly. Every tab shares the profile `data_directory` cookie jar and
-///    runs with Tracking Prevention `NONE`, so the multi-login cookies
-///    (`ACCOUNT_CHOOSER`, `SID`, `OSID`, `LSID`) stay intact.
+/// Escapes Google sign-in / "Add another account" flows out of the hidden
+/// cross-origin ogs.google.com One-Bar iframes embedded by Gmail and Drive.
+/// Those frames can navigate themselves to accounts.google.com but cannot
+/// raise a usable native popup, so the login UI used to be invisible.
+///
+/// Layers, from outer page inward:
+/// 0. top-level *.google.com pages wrap window.open and detached anchor
+///    clicks, and repair sandboxed switcher iframes by adding allow-popups;
+/// 1. an iframe that navigated to an accounts.google.com auth URL posts it
+///    through the WebView2 web-message bridge, with window.open fallback;
+/// 2. inside switcher frames, capture-phase clicks, window.open and detached
+///    anchor clicks use the same bridge; target="_blank" forms aimed at auth
+///    hosts are retargeted to _top;
+/// 3. Windows install_frame_auth_escape cancels trapped subframe auth
+///    navigations and navigates the top-level webview (same-tab, like YouTube).
+///
+/// Auth/add-account URLs open as a visible foreground tab sharing the profile
+/// cookie jar. Already-signed-in /u/<n> switches stay in the current tab.
+/// Google's hidden RotateCookies utility traffic is ignored so it never
+/// replaces the visible page. Tracking Prevention is NONE for the profile so
+/// ACCOUNT_CHOOSER / SID / OSID / LSID survive across Google subdomains.
 const AUTH_IFRAME_ESCAPE_INIT_SCRIPT: &str = r##"
 (() => {
   if (window.__parikaramAuthEscape) return;
   window.__parikaramAuthEscape = true;
-  // Universal IPC bridge to the Parikaram host. On Windows WebView2,
-  // window.chrome.webview.postMessage exists in EVERY frame - including
-  // cross-origin sandboxed ogs.google.com iframes - even with
-  // withGlobalTauri: false (external pages never get __TAURI_INTERNALS__).
-  // The host receives it via ICoreWebView2::WebMessageReceived and opens
-  // the URL as a foreground tab. Returns true only when the URL was
-  // actually delivered; callers must NOT swallow a click when it returns
-  // false (native handling then keeps its chance).
+
+  // Universal WebView2 IPC bridge. window.chrome.webview.postMessage exists in
+  // EVERY frame, including cross-origin sandboxed ogs.google.com iframes, even
+  // with withGlobalTauri: false. Returns true only when the URL was delivered;
+  // callers must not swallow a click when it returns false.
   const sendOpenNewTab = (raw) => {
     let resolved = null;
     try {
@@ -1594,19 +1784,29 @@ const AUTH_IFRAME_ESCAPE_INIT_SCRIPT: &str = r##"
     } catch (_) {}
     return false;
   };
-  const AUTH_PATH = /\/(AddSession|AccountChooser|ServiceLogin|InteractiveLogin|SignOutOptions|Logout|o\/oauth2\/|signin\/v2)/i;
-  const isAuthUrl = (raw) => {
+
+  // Hidden cookie rotation is utility traffic, not a sign-in flow.
+  const isSilentUtilityUrl = (raw) => {
     try {
       const u = new URL(String(raw), window.location.href);
-      return /(^|\.)accounts\.google\.com$/i.test(u.hostname) && AUTH_PATH.test(u.pathname);
+      return /(^|\.)accounts\.google\.com$/i.test(u.hostname) && /\/RotateCookies/i.test(u.pathname);
     } catch (_) {
       return false;
     }
   };
-  // Google auth/switcher hosts: "Manage your Google Account" links point at
-  // myaccount.google.com, "Sign in" / "Add another account" at
-  // accounts.google.com, the One-Bar switcher iframe itself at
-  // ogs.google.com, and consent flows at consent.google.com.
+
+  // Match the whole accounts host: Google keeps changing auth path names.
+  const isAuthUrl = (raw) => {
+    if (isSilentUtilityUrl(raw)) return false;
+    try {
+      const u = new URL(String(raw), window.location.href);
+      return /(^|\.)accounts\.google\.com$/i.test(u.hostname);
+    } catch (_) {
+      return false;
+    }
+  };
+
+  // Other Google identity hosts: myaccount, consent and the One-Bar iframe.
   const isGoogleAuthHost = (raw) => {
     try {
       const u = new URL(String(raw), window.location.href);
@@ -1615,32 +1815,82 @@ const AUTH_IFRAME_ESCAPE_INIT_SCRIPT: &str = r##"
       return false;
     }
   };
-  let href = "";
-  try {
-    href = window.location.href;
-  } catch (_) {
-    return;
-  }
-  // 0) Top-level *.google.com pages (mail / drive / calendar / docs):
-  // programmatic window.open(...) / detached <a target="_blank"> clicks at
-  // Google auth hosts go through the WebMessage bridge to a visible
-  // foreground tab (native NewWindowRequested handling is kept as the
-  // fallback when the bridge is unavailable). Also repairs sandboxed
-  // ogs.google.com switcher iframes whose sandbox attribute omits
-  // allow-popups - without it Chromium blocks <a target="_blank"> and
-  // window.open inside the iframe BEFORE NewWindowRequested can fire.
+
+  // Multi-login app URLs (/mail/u/1/, /drive/u/2/) switch accounts in place.
+  const isSwitchUrl = (raw) => {
+    if (isAuthUrl(raw)) return true;
+    try {
+      const u = new URL(String(raw), window.location.href);
+      return /(^|\.)google\.com$/i.test(u.hostname) && /\/u\/\d+(\/|$)/i.test(u.pathname);
+    } catch (_) {
+      return false;
+    }
+  };
+
+  const requestTopNavigate = (raw) => {
+    let resolved = "";
+    try {
+      resolved = new URL(String(raw), window.location.href).href;
+    } catch (_) {
+      return;
+    }
+    // Account switching stays in the visible tab (the YouTube behaviour).
+    if (isSwitchUrl(resolved) && !isAuthUrl(resolved)) {
+      try {
+        window.top.postMessage({ __parikaramAuthNavigate: true, url: resolved }, "*");
+        return;
+      } catch (_) {}
+    }
+    // Sign-in opens a foreground tab in the same profile.
+    if (sendOpenNewTab(resolved)) return;
+    try {
+      window.open(resolved, "_blank");
+    } catch (_) {}
+  };
+
   if (window === window.top) {
     let isGoogle = false;
     try {
       isGoogle = /(^|\.)google\.com$/i.test(window.location.hostname);
     } catch (_) {}
     if (isGoogle) {
+      const navigateSameTab = (raw) => {
+        try {
+          window.location.assign(new URL(String(raw), window.location.href).href);
+          return true;
+        } catch (_) {
+          return false;
+        }
+      };
+      window.addEventListener("message", (event) => {
+        const data = event.data;
+        if (!data || typeof data !== "object" || data.__parikaramAuthNavigate !== true) return;
+        let originHost = "";
+        try {
+          originHost = new URL(String(event.origin)).hostname.toLowerCase();
+        } catch (_) {
+          return;
+        }
+        if (!/(^|\.)google\.com$/i.test(originHost)) return;
+        if (!isSwitchUrl(data.url)) return;
+        if (isAuthUrl(data.url)) {
+          // Add another account: keep Gmail/Drive open in its own tab.
+          if (!sendOpenNewTab(data.url)) navigateSameTab(data.url);
+        } else {
+          navigateSameTab(data.url);
+        }
+      });
       const nativeOpen = window.open.bind(window);
       try {
         window.open = function () {
           const raw = arguments.length > 0 ? arguments[0] : null;
-          if (raw != null && (isAuthUrl(raw) || isGoogleAuthHost(raw)) && sendOpenNewTab(raw)) {
-            return null;
+          if (raw != null && isSilentUtilityUrl(raw)) return null;
+          if (raw != null && (isAuthUrl(raw) || isGoogleAuthHost(raw))) {
+            if (sendOpenNewTab(raw)) return null;
+            try {
+              nativeOpen(String(raw), "_blank");
+              return null;
+            } catch (_) {}
           }
           return nativeOpen.apply(window, arguments);
         };
@@ -1656,14 +1906,40 @@ const AUTH_IFRAME_ESCAPE_INIT_SCRIPT: &str = r##"
           if (
             target !== "" &&
             target !== "_self" &&
-            (isAuthUrl(anchorHref) || isGoogleAuthHost(anchorHref)) &&
-            sendOpenNewTab(anchorHref)
+            (isAuthUrl(anchorHref) || isGoogleAuthHost(anchorHref))
           ) {
-            return;
+            if (sendOpenNewTab(anchorHref)) return;
+            if (navigateSameTab(anchorHref)) return;
           }
           return nativeAnchorClick.apply(this, arguments);
         };
       } catch (_) {}
+      // Real clicks on account-switch links with target="_blank".
+      document.addEventListener(
+        "click",
+        (event) => {
+          const path = typeof event.composedPath === "function" ? event.composedPath() : [];
+          let anchor = null;
+          for (const node of path) {
+            if (node && typeof node.closest === "function") {
+              anchor = node.closest("a[href]");
+              if (anchor) break;
+            }
+          }
+          if (!anchor || event.defaultPrevented) return;
+          let target = "";
+          try {
+            target = String(anchor.getAttribute("target") || "").toLowerCase();
+          } catch (_) {}
+          const anchorHref = anchor.href || "";
+          if (!isSwitchUrl(anchorHref)) return;
+          if (target === "" || target === "_self" || target === "_top") return;
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          requestTopNavigate(anchor.href);
+        },
+        true,
+      );
       const repairSwitcherIframes = () => {
         let frames = [];
         try {
@@ -1699,21 +1975,19 @@ const AUTH_IFRAME_ESCAPE_INIT_SCRIPT: &str = r##"
     }
     return;
   }
-  // 1) This iframe itself navigated to a Google multi-account auth URL
-  // (clicking "Sign in" navigates the hidden switcher iframe to
-  // AddSession): re-request it via window.open so WebView2's
-  // NewWindowRequested router opens it as a visible foreground Parikaram
-  // tab instead of trapping the login form inside the tiny iframe.
+
+  let href = "";
+  try {
+    href = window.location.href;
+  } catch (_) {
+    return;
+  }
+  // The hidden switcher iframe navigated itself to a sign-in URL.
   if (isAuthUrl(href)) {
-    // One-shot per frame session: a reload of the iframe after the escape
-    // must not re-open the flow.
     try {
       if (window.sessionStorage.getItem("__parikaramAuthEscaped")) return;
       window.sessionStorage.setItem("__parikaramAuthEscaped", "1");
     } catch (_) {}
-    // Prefer the WebMessage bridge (works even inside sandboxed frames);
-    // fall back to a plain window.open so WebView2's NewWindowRequested
-    // router can still pick it up when the bridge is unavailable.
     if (!sendOpenNewTab(href)) {
       try {
         window.open(href, "_blank");
@@ -1721,16 +1995,7 @@ const AUTH_IFRAME_ESCAPE_INIT_SCRIPT: &str = r##"
     }
     return;
   }
-  // 2) Google One-Bar account switcher frames (ogs.google.com and
-  // accounts.google.com): cross-origin sandboxed frames where plain
-  // <a target="_blank"> clicks and window.open can be blocked BEFORE
-  // NewWindowRequested ever fires. Every switcher interaction is bridged
-  // straight to the host through sendOpenNewTab (WebView2
-  // WebMessageReceived -> foreground tab): capture-phase clicks, window.open
-  // and detached-anchor clicks alike. A click is only swallowed once the
-  // bridge actually delivered the URL. Top-frame navigation is NEVER used in
-  // these frames: the sandbox lacks allow-top-navigation, so a cross-origin
-  // top navigation throws a SecurityError.
+
   let onSwitcher = false;
   try {
     onSwitcher =
@@ -1738,6 +2003,7 @@ const AUTH_IFRAME_ESCAPE_INIT_SCRIPT: &str = r##"
       /(^|\.)accounts\.google\.com$/i.test(window.location.hostname);
   } catch (_) {}
   if (!onSwitcher) return;
+
   const wantsBridge = (target, linkHref) =>
     (target !== "" && target !== "_self") ||
     isAuthUrl(linkHref) ||
@@ -1746,6 +2012,7 @@ const AUTH_IFRAME_ESCAPE_INIT_SCRIPT: &str = r##"
   try {
     window.open = function () {
       const raw = arguments.length > 0 ? arguments[0] : null;
+      if (raw != null && isSilentUtilityUrl(raw)) return null;
       if (raw != null && (isAuthUrl(raw) || isGoogleAuthHost(raw))) {
         if (sendOpenNewTab(raw)) return null;
       }
@@ -1760,15 +2027,10 @@ const AUTH_IFRAME_ESCAPE_INIT_SCRIPT: &str = r##"
         target = String(this.getAttribute ? this.getAttribute("target") || "" : "").toLowerCase();
       } catch (_) {}
       const anchorHref = this.href || "";
-      if (wantsBridge(target, anchorHref) && sendOpenNewTab(anchorHref)) {
-        return;
-      }
+      if (wantsBridge(target, anchorHref) && sendOpenNewTab(anchorHref)) return;
       return nativeAnchorClick.apply(this, arguments);
     };
   } catch (_) {}
-  // Capture-phase clicks inside the switcher: "Manage your Google Account"
-  // (<a href="https://myaccount.google.com/..." target="_blank">), "Sign in"
-  // and "Add another account" links all route through the bridge.
   document.addEventListener(
     "click",
     (event) => {
@@ -1787,8 +2049,7 @@ const AUTH_IFRAME_ESCAPE_INIT_SCRIPT: &str = r##"
       } catch (_) {}
       const anchorHref = anchor.href || "";
       if (!wantsBridge(target, anchorHref)) return;
-      // Only swallow the click once the bridge delivered the URL; otherwise
-      // native handling (NewWindowRequested) still gets its chance.
+      // Swallow only after the bridge actually delivered the URL.
       if (sendOpenNewTab(anchorHref)) {
         event.preventDefault();
         event.stopPropagation();
@@ -1796,9 +2057,7 @@ const AUTH_IFRAME_ESCAPE_INIT_SCRIPT: &str = r##"
     },
     true,
   );
-  // 3) <form target="_blank"> submits aimed at accounts.google.com would
-  // spawn an invisible popup; retarget them to _top so Google's
-  // AddSession / AccountChooser form submission navigates visibly.
+  // Forms posted at auth hosts with target="_blank" would orphan the flow.
   document.addEventListener(
     "submit",
     (event) => {
@@ -1957,11 +2216,61 @@ fn install_direct_new_window_handler(app: &AppHandle, webview: &tauri::Webview) 
                         return Ok(());
                     }
                     let uri_string = take_pwstr(uri);
-                    // Every http(s) popup - Google `AddSession` /
+                    // Scripted popups that need `window.opener` (GitHub OAuth /
+                    // app install and sized `window.open` dialogs) are left
+                    // unhandled here so Tauri's `on_new_window` can create a
+                    // real popup window (`NewWindowResponse::Create`).
+                    let has_explicit_features = args
+                        .WindowFeatures()
+                        .map(|features| {
+                            let mut has_size = windows::core::BOOL::default();
+                            let mut has_position = windows::core::BOOL::default();
+                            let _ = features.HasSize(&mut has_size);
+                            let _ = features.HasPosition(&mut has_position);
+                            has_size.as_bool() || has_position.as_bool()
+                        })
+                        .unwrap_or(false);
+                    if should_open_popup_window(&uri_string, has_explicit_features) {
+                        // Hand the popup request to wry's `on_new_window`.
+                        // Register it first: if wry's deferred callback never
+                        // claims it, the watchdog opens a tab fallback.
+                        eprintln!("[new-window] native popup window: {uri_string}");
+                        let popup_id = register_pending_popup(&uri_string);
+                        PENDING_POPUP_ARGS.with(|slot| {
+                            slot.borrow_mut().push((popup_id, args.clone()));
+                        });
+                        let app_for_watchdog = app_for_handler.clone();
+                        let url_for_watchdog = uri_string.clone();
+                        std::mem::drop(tauri::async_runtime::spawn(async move {
+                            tokio::time::sleep(POPUP_HANDOFF_TIMEOUT).await;
+                            if release_pending_popup(popup_id) {
+                                eprintln!(
+                                    "[new-window] popup handoff timed out; opening tab fallback: {url_for_watchdog}"
+                                );
+                                // Suppress any default WebView2 popup for the
+                                // unclaimed event, then open the visible tab.
+                                let app_for_main = app_for_watchdog.clone();
+                                let url_for_main = url_for_watchdog.clone();
+                                let _ = app_for_watchdog.run_on_main_thread(move || {
+                                    PENDING_POPUP_ARGS.with(|slot| {
+                                        let mut list = slot.borrow_mut();
+                                        if let Some(index) =
+                                            list.iter().position(|(id, _)| *id == popup_id)
+                                        {
+                                            let (_, args) = list.remove(index);
+                                            let _ = args.SetHandled(true);
+                                        }
+                                    });
+                                    open_popup_tab_fallback(&app_for_main, &url_for_main);
+                                });
+                            }
+                        }));
+                        return Ok(());
+                    }
+                    // Every other http(s) popup - Google `AddSession` /
                     // `AccountChooser` multi-account auth included - becomes
-                    // a visible foreground tab. Never leave the event
-                    // unhandled: WebView2 would try to spawn a native popup
-                    // window that this child-webview host cannot display.
+                    // a visible foreground tab. Never leave those unhandled:
+                    // WebView2 would spawn an untracked native popup.
                     if is_openable_tab_url(&uri_string) {
                         eprintln!("[new-window] direct handler -> foreground tab: {uri_string}");
                         schedule_open_url_in_new_tab(&app_for_handler, uri_string);
@@ -2415,7 +2724,7 @@ fn install_download_tracking(app: &AppHandle, webview: &tauri::Webview) {
 fn install_download_tracking(_app: &AppHandle, _webview: &tauri::Webview) {}
 
 #[cfg(desktop)]
-pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
+pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) -> Result<(), String> {
     use tauri::webview::WebviewBuilder;
     use tauri::{LogicalPosition, LogicalSize, Rect, WebviewUrl};
 
@@ -2431,8 +2740,7 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
         snap.tabs.len()
     );
     let Some(window) = app.get_window("main") else {
-        eprintln!("[sync] no window main!");
-        return;
+        return Err("Cannot synchronize tabs: main window is unavailable".to_string());
     };
     // In native fullscreen the panes must cover the whole window from the
     // `0,0` origin, not the stored viewport which still carries the TopBar /
@@ -2458,17 +2766,17 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
 
     // Every webview of the active profile shares one data directory, so tabs see
     // each other's cookies, and no other profile can read them.
-    let profile_id = app
+    let store = app
         .try_state::<crate::store::StoreState>()
-        .map(|store| store.active_profile_id())
-        .unwrap_or_else(|| "default".to_string());
-    let profile_dir = match ensure_profile_data_dir(app, &profile_id) {
-        Ok(directory) => Some(directory),
-        Err(error) => {
-            eprintln!("Profile storage unavailable for {profile_id}: {error}");
-            None
-        }
-    };
+        .ok_or_else(|| "Cannot synchronize tabs: profile store is unavailable".to_string())?;
+    let profile_id = store
+        .0
+        .lock()
+        .map_err(|error| format!("Profile store lock failed: {error}"))?
+        .active_profile_id
+        .clone();
+    let profile_dir =
+        ensure_profile_data_dir(app, &profile_id).map_err(|error| error.to_string())?;
 
     // Build shield init script for child webviews
     let shield_script = crate::adblock::AdblockInner::build_shield_init_script(true);
@@ -2578,8 +2886,8 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
                     .on_permission_request({
                         let handle = app.clone();
                         let tab = aid.clone();
-                        move |webview, kind| {
-                            crate::permissions::handle_request(&handle, &tab, &webview, kind)
+                        move |_webview, kind| {
+                            crate::permissions::tauri_permission_hook(&handle, &tab, kind)
                         }
                     })
                     .on_download(|webview, event| {
@@ -2593,31 +2901,15 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
                     // login flow invisibly.
                     .on_new_window({
                         let handle = app.clone();
-                        move |url: tauri::Url, _features: tauri::webview::NewWindowFeatures| {
-                            // EVERY new-window URL - including Google `AddSession` /
-                            // `AccountChooser` multi-account auth popups - becomes a
-                            // foreground Parikaram tab (see `decide_new_window`):
-                            // an unhandled (`Allow`) NewWindowRequested would orphan
-                            // the flow because Parikaram's webviews are child
-                            // controls without a browser-chrome popup shell. A
-                            // foreground tab shares the exact same profile
-                            // `data_directory`, so the auth flow updates the shared
-                            // Google session cookies and Gmail/Drive refresh cleanly.
-                            // Deferred dispatch (see `schedule_open_url_in_new_tab`):
-                            // this fires inside WebView2's NewWindowRequested COM
-                            // callback on the STA UI thread.
-                            if is_auth_popup_url(&url) {
-                                eprintln!("[auth] routing auth popup to foreground tab: {url}");
-                            }
-                            if decide_new_window(url.as_str()) == NewWindowDecision::ForegroundTab {
-                                schedule_open_url_in_new_tab(&handle, url.to_string());
-                            }
-                            tauri::webview::NewWindowResponse::Deny
+                        move |url: tauri::Url, features: tauri::webview::NewWindowFeatures| {
+                            // GitHub OAuth / app install and scripted popups get a
+                            // real popup window so `window.opener` survives (see
+                            // `should_open_popup_window`). Google account popups
+                            // and normal links keep the foreground-tab flow.
+                            open_new_window_response(&handle, url, features)
                         }
                     });
-                if let Some(directory) = profile_dir.as_ref() {
-                    builder = builder.data_directory(directory.clone());
-                }
+                builder = builder.data_directory(profile_dir.clone());
                 match window.add_child(
                     builder,
                     LogicalPosition::new(primary_rect.x, primary_rect.y),
@@ -2627,6 +2919,9 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
                         eprintln!("[sync] add_child OK for {}", label);
                         // Filter requests natively, before any page script runs.
                         crate::request_guard::install(app, &webview, aid);
+                        // Deferred WebView2 permission handler: answers the
+                        // original page request without reloading the tab.
+                        crate::permissions::install_permission_handler(app, &webview, aid);
                         // Let cross-subdomain Google auth cookies through (the
                         // One-Bar account switcher needs them).
                         #[cfg(windows)]
@@ -2723,8 +3018,8 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
                     .on_permission_request({
                         let handle = app.clone();
                         let tab = sid.clone();
-                        move |webview, kind| {
-                            crate::permissions::handle_request(&handle, &tab, &webview, kind)
+                        move |_webview, kind| {
+                            crate::permissions::tauri_permission_hook(&handle, &tab, kind)
                         }
                     })
                     .on_download(|webview, event| {
@@ -2738,28 +3033,14 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
                     // login flow invisibly.
                     .on_new_window({
                         let handle = app.clone();
-                        move |url: tauri::Url, _features: tauri::webview::NewWindowFeatures| {
-                            // Same policy as the primary pane: every new-window
-                            // URL - Google `AddSession` / `AccountChooser`
-                            // popups included - becomes a foreground Parikaram
-                            // tab (see `decide_new_window`); `Allow` would
-                            // orphan the flow. Deferred dispatch (see
-                            // `schedule_open_url_in_new_tab`): this fires
-                            // inside WebView2's NewWindowRequested COM callback
-                            // on the STA UI thread.
-                            if is_auth_popup_url(&url) {
-                                eprintln!("[auth] routing auth popup to foreground tab: {url}");
-                            }
-                            if decide_new_window(url.as_str()) == NewWindowDecision::ForegroundTab {
-                                schedule_open_url_in_new_tab(&handle, url.to_string());
-                            }
-                            tauri::webview::NewWindowResponse::Deny
+                        move |url: tauri::Url, features: tauri::webview::NewWindowFeatures| {
+                            // Same policy as the primary pane (see
+                            // `open_new_window_response`).
+                            open_new_window_response(&handle, url, features)
                         }
                     });
                     // The split pane is isolated exactly like the primary one.
-                    if let Some(directory) = profile_dir.as_ref() {
-                        builder = builder.data_directory(directory.clone());
-                    }
+                    builder = builder.data_directory(profile_dir.clone());
                     match window.add_child(
                         builder,
                         LogicalPosition::new(rr.x, rr.y),
@@ -2767,6 +3048,9 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
                     ) {
                         Ok(webview) => {
                             crate::request_guard::install(app, &webview, sid);
+                            // Same deferred permission handler as the primary
+                            // pane.
+                            crate::permissions::install_permission_handler(app, &webview, sid);
                             #[cfg(windows)]
                             disable_tracking_prevention(&webview);
                             install_context_menu(app, &webview);
@@ -2807,10 +3091,13 @@ pub(crate) fn sync_native_webviews(app: &AppHandle, snap: &BrowserSnapshot) {
             }
         }
     }
+    Ok(())
 }
 
 #[cfg(not(desktop))]
-fn sync_native_webviews(_app: &AppHandle, _snap: &BrowserSnapshot) {}
+fn sync_native_webviews(_app: &AppHandle, _snap: &BrowserSnapshot) -> Result<(), String> {
+    Ok(())
+}
 
 macro_rules! sync_and_snapshot {
     ($app:expr, $state:expr) => {{
@@ -2819,7 +3106,7 @@ macro_rules! sync_and_snapshot {
         // of the struct literal's statement.
         let snap = $state.snapshot();
         #[cfg(desktop)]
-        sync_native_webviews($app, &snap);
+        sync_native_webviews($app, &snap)?;
         serde_json::to_value(snap).map_err(|e| e.to_string())
     }};
 }
@@ -3638,6 +3925,16 @@ mod tests {
     }
 
     #[test]
+    fn profile_directory_creation_failure_returns_error_without_fallback() {
+        let root =
+            std::env::temp_dir().join(format!("parikaram-profile-test-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&root, b"not a directory").expect("create test fixture");
+        let result = ensure_profile_dir_in(&root, "work");
+        assert!(result.is_err());
+        std::fs::remove_file(&root).expect("remove test fixture");
+    }
+
+    #[test]
     fn test_profile_storage_dirs_are_sanitized_and_isolated() {
         let root = std::path::Path::new("parikaram-profiles");
         assert_eq!(profile_dir_in(root, "default"), root.join("default"));
@@ -3840,25 +4137,33 @@ mod tests {
         // from sandboxed subframes.
         assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("window === window.top"));
         assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("accounts\\.google\\.com"));
-        assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("AddSession"));
-        assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("AccountChooser"));
-        assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("window.open(href"));
         // One-shot guard prevents reload loops.
         assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("__parikaramAuthEscaped"));
         // The One-Bar account switcher iframe host must be covered too.
         assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("ogs\\.google\\.com"));
         // window.open inside switcher frames is wrapped and re-routed.
         assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("window.open = function"));
-        // <form target="_blank"> submits aimed at accounts.google.com are
-        // retargeted to _top so AddSession / AccountChooser navigate visibly.
-        assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("form.target = \"_top\""));
+        // Direct Add another account anchors are caught during the click
+        // gesture, including newly introduced Google sign-in URL paths.
+        assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("\"click\""));
+        assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("event.composedPath"));
+        // Account-switch clicks pass through the top-frame postMessage bridge
+        // so the switch happens in the visible tab (same-tab like YouTube).
+        assert!(!AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("nativeOpen(anchor.href, \"_blank\")"));
+        assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("requestTopNavigate(anchor.href)"));
+        assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("__parikaramAuthNavigate"));
+        assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("window.top.postMessage"));
         // Top-level *.google.com pages wrap window.open AND anchor clicks so
         // programmatic auth opens are bridged to a foreground Parikaram tab.
         assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("google\\.com"));
         assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("HTMLAnchorElement.prototype.click"));
+        // Same-tab account switching still uses the top-frame message bridge.
+        assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("location.assign"));
+        assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("isSilentUtilityUrl"));
+        assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("RotateCookies"));
         // The WebView2 web-message bridge is the primary IPC channel: it
         // delivers URLs to the host from every frame (even with
-        // `withGlobalTauri: false`), and the sandbox-repair pass adds
+        // withGlobalTauri: false), and the sandbox-repair pass adds
         // allow-popups to the switcher iframe when possible.
         assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("window.chrome.webview.postMessage"));
         assert!(AUTH_IFRAME_ESCAPE_INIT_SCRIPT.contains("__parikaram_open_tab"));
@@ -4221,55 +4526,6 @@ mod tests {
     }
 
     #[test]
-    fn test_rewrite_google_account_slot_url() {
-        // An existing /u/<n> slot is replaced in place (YouTube-style
-        // instant same-tab switch), preserving path, query and fragment.
-        assert_eq!(
-            rewrite_google_account_slot_url("https://mail.google.com/mail/u/0/#inbox", 1)
-                .as_deref(),
-            Some("https://mail.google.com/mail/u/1/#inbox")
-        );
-        assert_eq!(
-            rewrite_google_account_slot_url("https://drive.google.com/drive/u/0/my-drive", 2)
-                .as_deref(),
-            Some("https://drive.google.com/drive/u/2/my-drive")
-        );
-        // With no slot in the path yet, /u/<slot>/ is inserted cleanly after
-        // the app segment (mail/drive get their app prefix, others get /u/<n>/).
-        assert_eq!(
-            rewrite_google_account_slot_url("https://mail.google.com/", 3).as_deref(),
-            Some("https://mail.google.com/mail/u/3/")
-        );
-        assert_eq!(
-            rewrite_google_account_slot_url("https://drive.google.com/", 0).as_deref(),
-            Some("https://drive.google.com/drive/u/0/")
-        );
-        assert_eq!(
-            rewrite_google_account_slot_url("https://calendar.google.com/", 0).as_deref(),
-            Some("https://calendar.google.com/u/0/")
-        );
-        // Query strings survive the rewrite.
-        assert_eq!(
-            rewrite_google_account_slot_url("https://mail.google.com/mail/u/0/?hl=en", 2)
-                .as_deref(),
-            Some("https://mail.google.com/mail/u/2/?hl=en")
-        );
-        // Non-Google hosts, non-http(s) schemes and out-of-range slots reject.
-        assert_eq!(
-            rewrite_google_account_slot_url("https://example.com/mail/u/0/", 1),
-            None
-        );
-        assert_eq!(
-            rewrite_google_account_slot_url("javascript:alert(1)", 1),
-            None
-        );
-        assert_eq!(
-            rewrite_google_account_slot_url("https://mail.google.com/mail/u/0/", 10),
-            None
-        );
-    }
-
-    #[test]
     fn test_is_google_auth_frame_escape_url() {
         // Every Google multi-account auth path on accounts.google.com is
         // escaped from trapped subframes to the top-level frame.
@@ -4347,5 +4603,63 @@ mod tests {
         // Unknown codes degrade to in_progress, never panic.
         assert_eq!(download_state_label(99), "in_progress");
         assert_eq!(download_state_label(-1), "in_progress");
+    }
+
+    #[test]
+    fn test_popup_window_policy_keeps_github_opener_and_google_tabs() {
+        // GitHub OAuth and app install open as real popup windows so the
+        // callback can postMessage to `window.opener` (Arena's Connect GitHub).
+        assert!(should_open_popup_window(
+            "https://github.com/login/oauth/authorize?client_id=abc",
+            false
+        ));
+        assert!(should_open_popup_window(
+            "https://github.com/apps/arena-ai-coding-agent/installations/new",
+            false
+        ));
+        // Scripted sized popups also need a real popup window.
+        assert!(should_open_popup_window(
+            "https://arena.ai/oauth/consent",
+            true
+        ));
+        // Google account popups keep the foreground-tab flow.
+        assert!(!should_open_popup_window(
+            "https://accounts.google.com/AccountChooser",
+            true
+        ));
+        // Normal links stay tabs; non-web payloads are dropped.
+        assert!(!should_open_popup_window(
+            "https://www.youtube.com/watch?v=abc",
+            false
+        ));
+        assert!(!should_open_popup_window("javascript:void(0)", true));
+        assert!(!should_open_popup_window("about:blank", true));
+    }
+
+    #[test]
+    fn test_popup_handoff_registry_claims_once_and_tracks_fallback() {
+        // wry claims the pending request: the watchdog can no longer fire.
+        let id = register_pending_popup("https://github.com/login/oauth/authorize?handoff=1");
+        assert_eq!(
+            claim_pending_popup("https://github.com/login/oauth/authorize?handoff=1"),
+            Some(id)
+        );
+        assert!(
+            !claim_pending_popup("https://github.com/login/oauth/authorize?handoff=1").is_some()
+        );
+        assert!(!release_pending_popup(id));
+
+        // No claim before the timeout: the watchdog releases it and the tab
+        // fallback marks the URL so a late wry callback skips the popup.
+        let id = register_pending_popup("https://github.com/login/oauth/authorize?handoff=2");
+        assert!(release_pending_popup(id));
+        assert!(!release_pending_popup(id));
+        mark_popup_fallback("https://github.com/login/oauth/authorize?handoff=2");
+        assert!(take_popup_fallback(
+            "https://github.com/login/oauth/authorize?handoff=2"
+        ));
+        assert!(!take_popup_fallback(
+            "https://github.com/login/oauth/authorize?handoff=2"
+        ));
     }
 }
