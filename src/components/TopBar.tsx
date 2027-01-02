@@ -20,6 +20,7 @@ import {
   Puzzle,
   Download,
   ExternalLink,
+  Settings,
   Users,
   UserPlus,
   X,
@@ -60,6 +61,8 @@ interface TopBarProps {
   onShieldPopoverToggle: (open: boolean) => void;
   updateOpen?: boolean;
   onUpdatePopoverToggle?: (open: boolean) => void;
+  /** Opens the Settings modal (hosted by App.tsx for overlay coordination). */
+  onOpenSettings?: () => void;
   workMode?: boolean;
   onToggleWorkMode?: () => void;
   aiOpen?: boolean;
@@ -114,6 +117,7 @@ export function TopBar({
   onShieldPopoverToggle,
   updateOpen = false,
   onUpdatePopoverToggle,
+  onOpenSettings,
   workMode,
   onToggleWorkMode,
   downloads = [],
@@ -822,7 +826,7 @@ export function TopBar({
                 ? `Downloads, ${liveDownload.progressPercent}% of ${liveDownload.fileName}`
                 : activeDownloads > 0
                   ? `Downloads, ${activeDownloads} active`
-                  : "Downloads"
+                  : "Downloads (Ctrl+J)"
             }
             title={
               liveDownload
@@ -831,7 +835,7 @@ export function TopBar({
                   ? `Downloaded ${justCompletedDownload.fileName}`
                   : activeDownloads > 0
                     ? `Downloads · ${activeDownloads} active`
-                    : "Downloads"
+                    : "Downloads (Ctrl+J)"
             }
             className={`${toolbarBtn(downloadsOpen)} relative w-8 ${
               liveDownload || activeDownloads > 0
@@ -894,7 +898,19 @@ export function TopBar({
           )}
         </span>
 
+        {/* Update pill: renders nothing while up-to-date (v0.3.24 declutter). */}
         <UpdateIndicator open={updateOpen} onOpenChange={onUpdatePopoverToggle} />
+
+        {onOpenSettings && (
+          <button
+            onClick={onOpenSettings}
+            aria-label="Settings"
+            title="Settings"
+            className={`${toolbarBtn(false)} w-8`}
+          >
+            <Settings size={14} />
+          </button>
+        )}
 
         {onToggleAiSidebar && (
           <button

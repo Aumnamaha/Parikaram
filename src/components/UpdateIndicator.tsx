@@ -1,85 +1,27 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { CSSProperties } from "react";
-import { invoke } from "@tauri-apps/api/core";
-import { Download, ExternalLink, LoaderCircle, RefreshCw, Sparkles } from "lucide-react";
-import { HAS_TAURI } from "../lib/tauri";
-const APP_VERSION = "0.3.3";
+import { ArrowUpCircle, Download, ExternalLink, LoaderCircle, RefreshCw } from "lucide-react";
+import {
+  checkForUpdates,
+  formatDate,
+  installSignedUpdate,
+  openExternalUrl,
+  RELEASES_PAGE,
+  topBarUpdateVisibility,
+  useUpdaterState,
+} from "../lib/updater";
 
-type ReleaseAsset = { name: string; browser_download_url: string };
-type Release = {
-  tag_name: string;
-  body?: string;
-  html_url: string;
-  published_at?: string;
-  assets: ReleaseAsset[];
-};
-type AppInfo = { version: string; target_os: string; arch: string };
-type UpdateState =
-  | { kind: "checking" }
-  | { kind: "available"; current: string; release: Release; asset?: ReleaseAsset }
-  | { kind: "current"; current: string; latest: string }
-  | { kind: "error"; message: string };
-
-const RELEASE_API = "https://api.github.com/repos/Aumnamaha/Parikaram/releases/latest";
-const RELEASES_PAGE = "https://github.com/Aumnamaha/Parikaram/releases/latest";
-
-/** Shape returned by the Rust `check_github_release_update` command. */
-type GithubReleaseCheck = {
-  tagName: string;
-  latestVersion: string;
-  currentVersion: string;
-  updateAvailable: boolean;
-  htmlUrl: string;
-  publishedAt?: string | null;
-  assets: { name: string; browserDownloadUrl: string }[];
-};
-
-/** Minimal surface of a signed `tauri-plugin-updater` Update object. */
-type SignedUpdateHandle = { version: string; downloadAndInstall: () => Promise<void> };
-
-function versionNumbers(version: string): number[] {
-  const match = version.match(/v?(\d+)\.(\d+)\.(\d+)/i);
-  return match ? [Number(match[1]), Number(match[2]), Number(match[3])] : [0, 0, 0];
-}
-
-function isNewer(latest: string, current: string): boolean {
-  const a = versionNumbers(latest);
-  const b = versionNumbers(current);
-  for (let index = 0; index < 3; index += 1) {
-    if (a[index] !== b[index]) return a[index] > b[index];
-  }
-  return false;
-}
-
-function matchInstaller(release: Release, appInfo: AppInfo): ReleaseAsset | undefined {
-  const target = appInfo.target_os.toLowerCase();
-  const arch = appInfo.arch.toLowerCase();
-  const extensions = target === "windows" ? [".exe", ".msi"] : target === "macos" ? [".dmg"] : [".appimage", ".deb"];
-  const candidates = release.assets.filter((asset) =>
-    extensions.some((extension) => asset.name.toLowerCase().endsWith(extension)),
-  );
-  const aliases = arch.includes("aarch64") || arch.includes("arm64")
-    ? ["aarch64", "arm64"]
-    : arch.includes("x86_64") || arch.includes("amd64")
-      ? ["x64", "x86_64", "amd64"]
-      : [];
-  const exact = candidates.find((asset) => aliases.some((alias) => asset.name.toLowerCase().includes(alias)));
-  const preferred = target === "windows"
-    ? candidates.find((asset) => asset.name.toLowerCase().endsWith(".exe"))
-    : target === "linux"
-      ? candidates.find((asset) => asset.name.toLowerCase().endsWith(".appimage"))
-      : undefined;
-  return exact ?? preferred ?? candidates[0];
-}
-
-function formatDate(value?: string): string {
-  if (!value) return "Recently";
-  const date = new Date(value);
-  return Number.isNaN(date.getTime())
-    ? "Recently"
-    : new Intl.DateTimeFormat(undefined, { dateStyle: "medium" }).format(date);
-}
-
+/**
+ * TopBar update indicator (v0.3.24+): renders NOTHING while the app is
+ * up-to-date, checking, or idle so the TopBar keeps exactly one
+ * download-shaped button (the Browser Downloads tray). Only when a newer
+ * release exists — or an update is actively installing — does it render a
+ * distinct accented pill with an UPWARD-arrow upgrade icon (never a plain
+ * downward arrow, which users confuse with file downloads).
+ *
+ * All state lives in the shared `src/lib/updater.ts` store so the Settings
+ * "Updates & Version" section stays in sync.
+ */
 export function UpdateIndicator({
   open: controlledOpen,
   onOpenChange,
@@ -90,127 +32,14 @@ export function UpdateIndicator({
   const [localOpen, setLocalOpen] = useState(false);
   const open = controlledOpen ?? localOpen;
   const setOpen = onOpenChange ?? setLocalOpen;
-  const [update, setUpdate] = useState<UpdateState>({ kind: "checking" });
+  const { update, signedVersion, installing, installError } = useUpdaterState();
   const [popoverPosition, setPopoverPosition] = useState<CSSProperties>({});
-  // Signed in-app updater path (tauri-plugin-updater + latest.json).
-  const signedRef = useRef<SignedUpdateHandle | null>(null);
-  const [signedVersion, setSignedVersion] = useState<string | null>(null);
-  const [installing, setInstalling] = useState(false);
-  const [installError, setInstallError] = useState<string | null>(null);
-  const appInfoRef = useRef<AppInfo>({
-    version: APP_VERSION,
-    target_os: navigator.userAgent.toLowerCase().includes("win")
-      ? "windows"
-      : navigator.userAgent.toLowerCase().includes("mac")
-        ? "macos"
-        : "linux",
-    arch: "",
-  });
   const buttonRef = useRef<HTMLButtonElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
 
-  const probeSignedUpdate = useCallback(async () => {
-    if (!HAS_TAURI) return;
-    try {
-      const { check } = await import("@tauri-apps/plugin-updater");
-      const found = await check();
-      if (found) {
-        signedRef.current = found as unknown as SignedUpdateHandle;
-        setSignedVersion(found.version);
-      }
-    } catch {
-      // No signed latest.json for this release: keep the unsigned GitHub
-      // asset fallback as the install path.
-      signedRef.current = null;
-      setSignedVersion(null);
-    }
-  }, []);
-
-  const checkForUpdates = useCallback(async () => {
-    setUpdate({ kind: "checking" });
-    let details = appInfoRef.current;
-    try {
-      details = await invoke<AppInfo>("get_app_info");
-      appInfoRef.current = details;
-    } catch {
-      // Browser previews use the bundled version and user-agent platform.
-    }
-    // Probe the signed updater endpoint independently; a missing signed
-    // latest.json simply leaves the unsigned GitHub fallback in charge.
-    void probeSignedUpdate();
-    try {
-      // Primary: the Rust command sends a proper User-Agent (GitHub rejects
-      // the default reqwest/webview UA with 403) and parses the payload.
-      let release: Release | null = null;
-      if (HAS_TAURI) {
-        try {
-          const check = await invoke<GithubReleaseCheck>("check_github_release_update");
-          release = {
-            tag_name: check.tagName,
-            html_url: check.htmlUrl,
-            published_at: check.publishedAt ?? undefined,
-            assets: check.assets.map((a) => ({
-              name: a.name,
-              browser_download_url: a.browserDownloadUrl,
-            })),
-          };
-        } catch {
-          release = null; // fall through to the direct fetch below
-        }
-      }
-      if (!release) {
-        const response = await fetch(RELEASE_API, {
-          headers: { Accept: "application/vnd.github+json" },
-          cache: "no-store",
-        });
-        if (!response.ok) {
-          if (response.status === 403 || response.status === 429) {
-            throw new Error("GitHub is rate-limiting release checks. Try again later or open Releases.");
-          }
-          throw new Error("GitHub returned " + response.status + ". Try again later or open Releases.");
-        }
-        release = (await response.json()) as Release;
-      }
-      if (!release.tag_name || !Array.isArray(release.assets)) {
-        throw new Error("GitHub returned invalid release information. Open Releases to check manually.");
-      }
-      const current = details.version || APP_VERSION;
-      if (!isNewer(release.tag_name, current)) {
-        setUpdate({ kind: "current", current, latest: release.tag_name.replace(/^v/i, "") });
-      } else {
-        setUpdate({ kind: "available", current, release, asset: matchInstaller(release, details) });
-      }
-    } catch (error) {
-      setUpdate({
-        kind: "error",
-        message: error instanceof Error ? error.message : "Could not check GitHub Releases.",
-      });
-    }
-  }, [probeSignedUpdate]);
-
-  const installSignedUpdate = useCallback(async () => {
-    const pending = signedRef.current;
-    if (!pending || installing) return;
-    setInstalling(true);
-    setInstallError(null);
-    try {
-      await pending.downloadAndInstall();
-      const { relaunch } = await import("@tauri-apps/plugin-process");
-      await relaunch();
-    } catch (error) {
-      setInstalling(false);
-      setInstallError(typeof error === "string" ? error : error instanceof Error ? error.message : "Update installation failed.");
-    }
-  }, [installing]);
-
-  useEffect(() => {
-    const initialCheck = window.setTimeout(() => void checkForUpdates(), 0);
-    const interval = window.setInterval(() => void checkForUpdates(), 6 * 60 * 60 * 1000);
-    return () => {
-      window.clearTimeout(initialCheck);
-      window.clearInterval(interval);
-    };
-  }, [checkForUpdates]);
+  const available = update.kind === "available";
+  const checking = update.kind === "checking";
+  const visible = topBarUpdateVisibility(update, installing);
 
   useEffect(() => {
     if (!open) return;
@@ -229,23 +58,12 @@ export function UpdateIndicator({
     };
   }, [open, setOpen]);
 
-  // The main shell window denies native popups, so target="_blank" links go
-  // nowhere. Hand the URL to the backend, which opens it in the system browser.
-  const openExternal = (url: string) => {
-    if (!HAS_TAURI) {
-      window.open(url, "_blank", "noreferrer");
-      return;
-    }
-    invoke("open_external_url", { url }).catch((error) => console.error("Failed to open URL:", error));
-  };
+  // Declutter rule: hidden entirely unless an update is available/installing.
+  if (visible === "hidden" && !open) return null;
 
-  const available = update.kind === "available";
-  const checking = update.kind === "checking";
-  const buttonLabel = checking
-    ? "Checking for updates"
-    : available
-      ? "Update available: " + update.release.tag_name.replace(/^v/i, "")
-      : "Check for updates";
+  const versionLabel = available
+    ? update.release.tag_name.replace(/^v/i, "")
+    : signedVersion ?? (update.kind === "current" ? update.latest : "");
 
   return (
     <span className="relative">
@@ -265,18 +83,28 @@ export function UpdateIndicator({
           }
           setOpen(nextOpen);
         }}
-        aria-label={buttonLabel}
+        aria-label={"App update available: " + versionLabel}
         aria-expanded={open}
         aria-haspopup="dialog"
-        title={buttonLabel}
-        className={"relative flex h-8 w-8 items-center justify-center rounded-lg border transition-colors " + (
-          open || available
-            ? "border-white/10 bg-white/[0.08] text-[var(--text-primary)]"
-            : "border-transparent text-[var(--text-secondary)] hover:bg-white/[0.06] hover:text-[var(--text-primary)]"
-        )}
+        title={"App Update Available — v" + versionLabel}
+        className={
+          "flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-[10.5px] font-medium transition-colors " + (
+            open
+              ? "border-emerald-400/40 bg-emerald-500/20 text-emerald-200"
+              : "border-emerald-500/25 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20"
+          )
+        }
       >
-        {checking ? <LoaderCircle size={14} className="animate-spin" /> : available ? <Sparkles size={14} /> : <Download size={14} />}
-        {available && <span aria-hidden="true" className="absolute right-[5px] top-[5px] h-1.5 w-1.5 rounded-full bg-emerald-400 ring-2 ring-[var(--chrome)]" />}
+        {installing ? (
+          <LoaderCircle size={13} className="animate-spin" aria-hidden="true" />
+        ) : (
+          <ArrowUpCircle size={13} aria-hidden="true" />
+        )}
+        <span>{installing ? "Updating…" : "Update v" + versionLabel}</span>
+        <span
+          aria-hidden="true"
+          className="h-1.5 w-1.5 rounded-full bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.9)]"
+        />
       </button>
 
       {open && (
@@ -291,7 +119,7 @@ export function UpdateIndicator({
             <span className={"mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg " + (
               available ? "bg-emerald-500/15 text-emerald-400" : "bg-[var(--glass-quiet)] text-[var(--text-secondary)]"
             )}>
-              {checking ? <LoaderCircle size={14} className="animate-spin" /> : available ? <Sparkles size={14} /> : <Download size={14} />}
+              {checking ? <LoaderCircle size={14} className="animate-spin" /> : available ? <ArrowUpCircle size={14} /> : <ArrowUpCircle size={14} />}
             </span>
             <div className="min-w-0 flex-1">
               <div className="text-[12px] font-medium">
@@ -316,7 +144,7 @@ export function UpdateIndicator({
                     disabled={installing}
                     className="mt-3 flex w-full items-center justify-center gap-2 rounded-lg bg-emerald-500/15 px-3 py-2 text-[10.5px] font-medium text-emerald-300 transition-colors hover:bg-emerald-500/20 disabled:opacity-60"
                   >
-                    {installing ? <LoaderCircle size={13} className="animate-spin" /> : <Download size={13} />}
+                    {installing ? <LoaderCircle size={13} className="animate-spin" /> : <ArrowUpCircle size={13} />}
                     {installing ? "Installing update…" : "Install & Restart (v" + signedVersion + ")"}
                   </button>
                   {installError && (
@@ -332,7 +160,7 @@ export function UpdateIndicator({
                 <>
                   <button
                     type="button"
-                    onClick={() => openExternal(update.asset!.browser_download_url)}
+                    onClick={() => openExternalUrl(update.asset!.browser_download_url)}
                     className="mt-3 flex w-full items-center justify-between rounded-lg bg-emerald-500/15 px-3 py-2 text-left text-[10.5px] font-medium text-emerald-300 transition-colors hover:bg-emerald-500/20"
                   >
                     <span className="flex min-w-0 items-center gap-2">
@@ -371,7 +199,7 @@ export function UpdateIndicator({
             <button
               type="button"
               onClick={() =>
-                openExternal(update.kind === "available" ? update.release.html_url : RELEASES_PAGE)
+                openExternalUrl(update.kind === "available" ? update.release.html_url : RELEASES_PAGE)
               }
               className="flex items-center gap-1 text-[9.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
             >

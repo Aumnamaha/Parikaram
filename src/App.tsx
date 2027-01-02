@@ -21,6 +21,7 @@ import { HAS_TAURI } from "./lib/tauri";
 import { formatShortcut, isModKey } from "./utils/shortcuts";
 import { ShortcutBadge } from "./components/ShortcutBadge";
 import { AboutModal } from "./components/ParikaramLogo";
+import { SettingsModal } from "./components/SettingsModal";
 
 /* ── DEFAULT_SNAPSHOT: guarantees the UI renders immediately on frame 1,
       never hanging on "Loading..." or "Initializing workspace..." ── */
@@ -96,6 +97,8 @@ function App() {
   // overlay-hidden coordination while open, exactly like the Shields popover.
   const [accountsPopoverOpen, setAccountsPopoverOpen] = useState(false);
   const [aboutOpen, setAboutOpen] = useState(false);
+  // Settings modal (v0.3.24): hosts the manual "Updates & Version" checker.
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [theme, setTheme] = useState<ThemeId>(readStoredTheme);
 
   // Store state (Phase 3B)
@@ -550,6 +553,10 @@ function App() {
       const mod = isModKey(e);
 
       if (e.key === "Escape") {
+        if (settingsOpen) {
+          setSettingsOpen(false);
+          return;
+        }
         if (aboutOpen) {
           setAboutOpen(false);
           return;
@@ -645,6 +652,12 @@ function App() {
       }
 
       switch (e.key.toLowerCase()) {
+        case "j":
+          // Ctrl/Cmd+J toggles the Browser Download Manager popover
+          // (matches the TopBar Downloads button tooltip).
+          e.preventDefault();
+          setDownloadsOpen((p) => !p);
+          return;
         case "t":
           e.preventDefault();
           openTab();
@@ -685,6 +698,7 @@ function App() {
     return () => window.removeEventListener("keydown", handler);
   }, [
     aboutOpen,
+    settingsOpen,
     commandPaletteOpen,
     shieldPopoverOpen,
     updatePopoverOpen,
@@ -748,6 +762,7 @@ function App() {
             onShieldPopoverToggle={setShieldPopoverOpen}
             updateOpen={updatePopoverOpen}
             onUpdatePopoverToggle={setUpdatePopoverOpen}
+            onOpenSettings={() => setSettingsOpen(true)}
             workMode={workMode}
             onToggleWorkMode={() => setWorkMode((p) => !p)}
             downloads={downloads}
@@ -850,6 +865,8 @@ function App() {
       )}
 
       {aboutOpen && <AboutModal onClose={() => setAboutOpen(false)} />}
+
+      {settingsOpen && <SettingsModal onClose={() => setSettingsOpen(false)} />}
 
       {commandPaletteOpen && (
         <CommandPalette
