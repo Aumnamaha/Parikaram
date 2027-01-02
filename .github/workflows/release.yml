@@ -60,6 +60,19 @@ jobs:
         # (pre-installed on all three runner images) for this step.
         shell: bash
         run: node scripts/sync-version.mjs "${GITHUB_REF_NAME#v}"
+      - name: Warn when updater signing key is missing
+        # tauri-action only generates updater artifacts (latest.json +
+        # signatures) when TAURI_SIGNING_PRIVATE_KEY is set; surface a clear
+        # annotation instead of a silent skip when the secret is empty.
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "::warning::TAURI_SIGNING_PRIVATE_KEY secret is empty - updater artifacts (latest.json) will NOT be published for this release."
+          else
+            echo "Updater signing key present - tauri-action will emit latest.json + signatures."
+          fi
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

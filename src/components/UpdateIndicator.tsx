@@ -23,6 +23,20 @@ type UpdateState =
 const RELEASE_API = "https://api.github.com/repos/Aumnamaha/Parikaram/releases/latest";
 const RELEASES_PAGE = "https://github.com/Aumnamaha/Parikaram/releases/latest";
 
+/** Shape returned by the Rust `check_github_release_update` command. */
+type GithubReleaseCheck = {
+  tagName: string;
+  latestVersion: string;
+  currentVersion: string;
+  updateAvailable: boolean;
+  htmlUrl: string;
+  publishedAt?: string | null;
+  assets: { name: string; browserDownloadUrl: string }[];
+};
+
+/** Minimal surface of a signed `tauri-plugin-updater` Update object. */
+type SignedUpdateHandle = { version: string; downloadAndInstall: () => Promise<void> };
+
 function versionNumbers(version: string): number[] {
   const match = version.match(/v?(\d+)\.(\d+)\.(\d+)/i);
   return match ? [Number(match[1]), Number(match[2]), Number(match[3])] : [0, 0, 0];
@@ -78,6 +92,11 @@ export function UpdateIndicator({
   const setOpen = onOpenChange ?? setLocalOpen;
   const [update, setUpdate] = useState<UpdateState>({ kind: "checking" });
   const [popoverPosition, setPopoverPosition] = useState<CSSProperties>({});
+  // Signed in-app updater path (tauri-plugin-updater + latest.json).
+  const signedRef = useRef<SignedUpdateHandle | null>(null);
+  const [signedVersion, setSignedVersion] = useState<string | null>(null);
+  const [installing, setInstalling] = useState(false);
+  const [installError, setInstallError] = useState<string | null>(null);
   const appInfoRef = useRef<AppInfo>({
     version: APP_VERSION,
     target_os: navigator.userAgent.toLowerCase().includes("win")
@@ -90,6 +109,23 @@ export function UpdateIndicator({
   const buttonRef = useRef<HTMLButtonElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
 
+  const probeSignedUpdate = useCallback(async () => {
+    if (!HAS_TAURI) return;
+    try {
+      const { check } = await import("@tauri-apps/plugin-updater");
+      const found = await check();
+      if (found) {
+        signedRef.current = found as unknown as SignedUpdateHandle;
+        setSignedVersion(found.version);
+      }
+    } catch {
+      // No signed latest.json for this release: keep the unsigned GitHub
+      // asset fallback as the install path.
+      signedRef.current = null;
+      setSignedVersion(null);
+    }
+  }, []);
+
   const checkForUpdates = useCallback(async () => {
     setUpdate({ kind: "checking" });
     let details = appInfoRef.current;
@@ -99,18 +135,42 @@ export function UpdateIndicator({
     } catch {
       // Browser previews use the bundled version and user-agent platform.
     }
+    // Probe the signed updater endpoint independently; a missing signed
+    // latest.json simply leaves the unsigned GitHub fallback in charge.
+    void probeSignedUpdate();
     try {
-      const response = await fetch(RELEASE_API, {
-        headers: { Accept: "application/vnd.github+json" },
-        cache: "no-store",
-      });
-      if (!response.ok) {
-        if (response.status === 403 || response.status === 429) {
-          throw new Error("GitHub is rate-limiting release checks. Try again later or open Releases.");
+      // Primary: the Rust command sends a proper User-Agent (GitHub rejects
+      // the default reqwest/webview UA with 403) and parses the payload.
+      let release: Release | null = null;
+      if (HAS_TAURI) {
+        try {
+          const check = await invoke<GithubReleaseCheck>("check_github_release_update");
+          release = {
+            tag_name: check.tagName,
+            html_url: check.htmlUrl,
+            published_at: check.publishedAt ?? undefined,
+            assets: check.assets.map((a) => ({
+              name: a.name,
+              browser_download_url: a.browserDownloadUrl,
+            })),
+          };
+        } catch {
+          release = null; // fall through to the direct fetch below
         }
-        throw new Error("GitHub returned " + response.status + ". Try again later or open Releases.");
       }
-      const release = await response.json() as Release;
+      if (!release) {
+        const response = await fetch(RELEASE_API, {
+          headers: { Accept: "application/vnd.github+json" },
+          cache: "no-store",
+        });
+        if (!response.ok) {
+          if (response.status === 403 || response.status === 429) {
+            throw new Error("GitHub is rate-limiting release checks. Try again later or open Releases.");
+          }
+          throw new Error("GitHub returned " + response.status + ". Try again later or open Releases.");
+        }
+        release = (await response.json()) as Release;
+      }
       if (!release.tag_name || !Array.isArray(release.assets)) {
         throw new Error("GitHub returned invalid release information. Open Releases to check manually.");
       }
@@ -126,7 +186,22 @@ export function UpdateIndicator({
         message: error instanceof Error ? error.message : "Could not check GitHub Releases.",
       });
     }
-  }, []);
+  }, [probeSignedUpdate]);
+
+  const installSignedUpdate = useCallback(async () => {
+    const pending = signedRef.current;
+    if (!pending || installing) return;
+    setInstalling(true);
+    setInstallError(null);
+    try {
+      await pending.downloadAndInstall();
+      const { relaunch } = await import("@tauri-apps/plugin-process");
+      await relaunch();
+    } catch (error) {
+      setInstalling(false);
+      setInstallError(typeof error === "string" ? error : error instanceof Error ? error.message : "Update installation failed.");
+    }
+  }, [installing]);
 
   useEffect(() => {
     const initialCheck = window.setTimeout(() => void checkForUpdates(), 0);
@@ -233,7 +308,27 @@ export function UpdateIndicator({
 
           {update.kind === "available" && (
             <>
-              {update.asset ? (
+              {signedVersion ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => void installSignedUpdate()}
+                    disabled={installing}
+                    className="mt-3 flex w-full items-center justify-center gap-2 rounded-lg bg-emerald-500/15 px-3 py-2 text-[10.5px] font-medium text-emerald-300 transition-colors hover:bg-emerald-500/20 disabled:opacity-60"
+                  >
+                    {installing ? <LoaderCircle size={13} className="animate-spin" /> : <Download size={13} />}
+                    {installing ? "Installing update…" : "Install & Restart (v" + signedVersion + ")"}
+                  </button>
+                  {installError && (
+                    <p className="mt-1.5 rounded-lg bg-rose-500/10 px-2.5 py-1.5 text-[9.5px] leading-relaxed text-rose-300">
+                      {installError}
+                    </p>
+                  )}
+                  <p className="mt-1.5 text-[9.5px] leading-relaxed text-[var(--text-muted)]">
+                    Signed update: downloads and verifies in-app, then restarts Parikaram.
+                  </p>
+                </>
+              ) : update.asset ? (
                 <>
                   <button
                     type="button"

@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { ShortcutBadge } from "./ShortcutBadge";
 import type { BrowserSnapshot } from "../types/browser";
 import type { AiProviderInfo, UiChatMessage, QuickAction } from "../types/ai";
-import { Sparkles, X, Send, Key, Trash2, Copy, ChevronDown, ChevronUp, Bot, Settings, Cpu } from "lucide-react";
+import { Sparkles, X, Send, Key, Trash2, Copy, ChevronDown, ChevronUp, Bot, Settings, Cpu, RefreshCw, LoaderCircle } from "lucide-react";
 import type { DragRegionStyle } from "../types/style";
 import { listenAiStream } from "../lib/ai-stream";
 import { HAS_TAURI } from "../lib/tauri";
@@ -154,6 +154,10 @@ export function AiSidebar({ snap, onClose, onRefresh }: AiSidebarProps) {
   const [geminiLocalFallback, setGeminiLocalFallback] = useState(
     () => !HAS_TAURI && !!readPreference(GEMINI_LOCAL_KEY_KEY),
   );
+  // Live model catalogue imported from the Gemini v1beta/models API.
+  const [geminiModels, setGeminiModels] = useState<string[]>([]);
+  const [geminiModelsBusy, setGeminiModelsBusy] = useState(false);
+  const [geminiModelsError, setGeminiModelsError] = useState<string | null>(null);
 
   // Persist the selected tab and Gemini model across sessions.
   useEffect(() => {
@@ -400,7 +404,40 @@ export function AiSidebar({ snap, onClose, onRefresh }: AiSidebarProps) {
     setGeminiEmailInput("");
     setShowGeminiAuthForm(false);
     await refreshProviders();
+    // A fresh key means a fresh catalogue: pull the models it can access.
+    void importGeminiModels();
   };
+
+  /**
+   * Imports every Gemini model the saved (or given) API key can call via the
+   * native v1beta/models endpoint, replacing the static fallback list.
+   */
+  const importGeminiModels = async () => {
+    if (!HAS_TAURI || geminiModelsBusy) return;
+    setGeminiModelsBusy(true);
+    setGeminiModelsError(null);
+    try {
+      const list = await invoke<{ id: string }[]>("list_gemini_models", { apiKey: null });
+      const ids = list.map((m) => m.id).filter((id) => typeof id === "string" && id.length > 0);
+      if (ids.length === 0) {
+        setGeminiModelsError("No chat-capable models found for this API key.");
+      } else {
+        setGeminiModels(ids);
+        setGeminiModel((prev) => (ids.includes(prev) ? prev : ids[0]));
+      }
+    } catch (error) {
+      setGeminiModelsError(typeof error === "string" ? error : error instanceof Error ? error.message : "Model import failed.");
+    } finally {
+      setGeminiModelsBusy(false);
+    }
+  };
+
+  // Auto-import the catalogue whenever a Gemini session exists (mount or
+  // profile change) so the dropdown always reflects the signed-in key.
+  useEffect(() => {
+    if (geminiProfile) void importGeminiModels();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [geminiProfile]);
 
   const handleGeminiSignOut = async () => {
     if (HAS_TAURI) {
@@ -627,13 +664,38 @@ export function AiSidebar({ snap, onClose, onRefresh }: AiSidebarProps) {
                   onChange={(e) => setGeminiModel(e.target.value)}
                   className="field mono flex-1 cursor-pointer py-1 text-[11px]"
                 >
-                  {GEMINI_MODELS.map((m) => (
+                  {(geminiModels.length > 0
+                    ? geminiModels
+                    : GEMINI_MODELS
+                  ).map((m) => (
                     <option key={m} value={m}>
                       {m}
                     </option>
                   ))}
                 </select>
+                <button
+                  type="button"
+                  onClick={() => void importGeminiModels()}
+                  disabled={geminiModelsBusy}
+                  title="Import available Gemini models for the saved API key"
+                  aria-label="Import available Gemini models"
+                  className="shrink-0 rounded-md border border-[#262837] p-1 text-[var(--text-secondary)] transition-colors hover:bg-white/[0.06] hover:text-[var(--text-primary)] disabled:opacity-50"
+                >
+                  {geminiModelsBusy ? (
+                    <LoaderCircle size={12} className="animate-spin" />
+                  ) : (
+                    <RefreshCw size={12} />
+                  )}
+                </button>
               </div>
+              {geminiModelsError && (
+                <p className="text-[9.5px] leading-relaxed text-amber-300/80">{geminiModelsError}</p>
+              )}
+              {geminiModels.length > 0 && !geminiModelsError && (
+                <p className="text-[9px] text-[var(--text-muted)]">
+                  {geminiModels.length} model{geminiModels.length === 1 ? "" : "s"} imported from your API key.
+                </p>
+              )}
             </>
           ) : (
             <div className="space-y-2 rounded-xl border border-[#262837] bg-[#181a24] p-3.5">

@@ -679,6 +679,136 @@ pub async fn list_provider_models(
         .unwrap_or_default())
 }
 
+/// One entry of the native Gemini `v1beta/models` catalogue, reduced to the
+/// fields the Neural panel needs to render a model picker.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct GeminiModelInfo {
+    pub id: String,
+    pub display_name: String,
+    pub description: String,
+    pub input_token_limit: Option<u64>,
+    pub output_token_limit: Option<u64>,
+}
+
+/// Parses one page of `GET /v1beta/models`.
+///
+/// Keeps only models whose `supportedGenerationMethods` contains
+/// `generateContent` (chat-capable), strips the `models/` name prefix, and
+/// returns the optional `nextPageToken` for pagination. Pure so it can be
+/// unit-tested without network access.
+pub fn parse_gemini_models_page(
+    value: &serde_json::Value,
+) -> (Vec<GeminiModelInfo>, Option<String>) {
+    let mut models = Vec::new();
+    if let Some(arr) = value.get("models").and_then(|v| v.as_array()) {
+        for entry in arr {
+            let supports_generate = entry
+                .get("supportedGenerationMethods")
+                .and_then(|v| v.as_array())
+                .map(|methods| {
+                    methods
+                        .iter()
+                        .any(|m| m.as_str() == Some("generateContent"))
+                })
+                .unwrap_or(false);
+            if !supports_generate {
+                continue;
+            }
+            let Some(raw_name) = entry.get("name").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let id = raw_name
+                .strip_prefix("models/")
+                .unwrap_or(raw_name)
+                .to_string();
+            if id.is_empty() {
+                continue;
+            }
+            models.push(GeminiModelInfo {
+                display_name: entry
+                    .get("displayName")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(id.as_str())
+                    .to_string(),
+                description: entry
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+                input_token_limit: entry.get("inputTokenLimit").and_then(|v| v.as_u64()),
+                output_token_limit: entry.get("outputTokenLimit").and_then(|v| v.as_u64()),
+                id,
+            });
+        }
+    }
+    let next = value
+        .get("nextPageToken")
+        .and_then(|v| v.as_str())
+        .filter(|t| !t.is_empty())
+        .map(String::from);
+    (models, next)
+}
+
+/// Lists every Gemini model available to an API key via the native
+/// `v1beta/models` endpoint, following `nextPageToken` (bounded at 10 pages).
+/// Falls back to the OS-keychain Gemini key when `api_key` is `None`/empty.
+#[tauri::command]
+pub async fn list_gemini_models(
+    state: State<'_, AiState>,
+    api_key: Option<String>,
+) -> Result<Vec<GeminiModelInfo>, String> {
+    let key = match api_key.filter(|k| !k.trim().is_empty()) {
+        Some(explicit) => explicit.trim().to_string(),
+        None => state
+            .0
+            .lock()
+            .map_err(|e| e.to_string())?
+            .get_api_key("gemini")
+            .ok_or_else(|| {
+                "No Gemini API key saved. Add one in the Neural panel first.".to_string()
+            })?,
+    };
+
+    let client = reqwest::Client::new();
+    let mut results: Vec<GeminiModelInfo> = Vec::new();
+    let mut page_token: Option<String> = None;
+    for _ in 0..10 {
+        let mut query = vec![("key", key.as_str())];
+        if let Some(token) = page_token.as_deref() {
+            query.push(("pageToken", token));
+        }
+        let resp = client
+            .get("https://generativelanguage.googleapis.com/v1beta/models")
+            .query(&query)
+            .send()
+            .await
+            .map_err(|e| format!("Gemini model list request failed: {e}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(format!(
+                "Gemini API returned HTTP {status}. Check the API key."
+            ));
+        }
+        let body: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("Invalid Gemini models payload: {e}"))?;
+        let (models, next) = parse_gemini_models_page(&body);
+        results.extend(models);
+        match next {
+            Some(token) => page_token = Some(token),
+            None => break,
+        }
+    }
+
+    // De-duplicate by id while preserving API order.
+    let mut seen = std::collections::HashSet::new();
+    results.retain(|m| seen.insert(m.id.clone()));
+    Ok(results)
+}
+
 #[tauri::command]
 pub async fn stream_ai_chat(
     app: AppHandle,
@@ -1206,5 +1336,68 @@ mod tests {
             !inner.refresh_provider_info(&gemini).has_key,
             "sign-out must clear the stored Gemini key so has_key flips to false"
         );
+    }
+
+    #[test]
+    fn test_parse_gemini_models_page_filters_and_strips_prefix() {
+        let page = serde_json::json!({
+            "models": [
+                {
+                    "name": "models/gemini-2.5-flash",
+                    "displayName": "Gemini 2.5 Flash",
+                    "description": "Fast multimodal model",
+                    "inputTokenLimit": 1048576,
+                    "outputTokenLimit": 65536,
+                    "supportedGenerationMethods": ["generateContent", "countTokens"]
+                },
+                {
+                    "name": "models/embedding-001",
+                    "supportedGenerationMethods": ["embedContent"]
+                },
+                {
+                    "name": "models/gemini-2.5-pro",
+                    "supportedGenerationMethods": ["generateContent"]
+                },
+                {
+                    "supportedGenerationMethods": ["generateContent"]
+                }
+            ],
+            "nextPageToken": "abc123"
+        });
+        let (models, next) = parse_gemini_models_page(&page);
+        assert_eq!(next.as_deref(), Some("abc123"));
+        assert_eq!(models.len(), 2, "only generateContent models survive");
+        assert_eq!(models[0].id, "gemini-2.5-flash");
+        assert_eq!(models[0].display_name, "Gemini 2.5 Flash");
+        assert_eq!(models[0].description, "Fast multimodal model");
+        assert_eq!(models[0].input_token_limit, Some(1048576));
+        assert_eq!(models[0].output_token_limit, Some(65536));
+        assert_eq!(models[1].id, "gemini-2.5-pro");
+        // Missing displayName falls back to the stripped id.
+        assert_eq!(models[1].display_name, "gemini-2.5-pro");
+        assert_eq!(models[1].description, "");
+        assert_eq!(models[1].input_token_limit, None);
+    }
+
+    #[test]
+    fn test_parse_gemini_models_page_edge_cases() {
+        // No models key at all.
+        let (models, next) = parse_gemini_models_page(&serde_json::json!({}));
+        assert!(models.is_empty());
+        assert_eq!(next, None);
+
+        // Empty nextPageToken is treated as "no more pages".
+        let (models, next) = parse_gemini_models_page(&serde_json::json!({
+            "models": [],
+            "nextPageToken": ""
+        }));
+        assert!(models.is_empty());
+        assert_eq!(next, None);
+
+        // A model without supportedGenerationMethods is dropped.
+        let (models, _) = parse_gemini_models_page(&serde_json::json!({
+            "models": [{ "name": "models/gemini-legacy" }]
+        }));
+        assert!(models.is_empty());
     }
 }

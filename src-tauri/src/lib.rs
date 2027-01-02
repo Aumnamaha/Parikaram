@@ -6,6 +6,7 @@ pub mod browser;
 pub mod permissions;
 pub mod request_guard;
 pub mod store;
+pub mod updater;
 pub mod wallpaper;
 
 use serde_json::Value;
@@ -52,6 +53,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .setup(|app| {
             eprintln!("[boot] setup() starting");
             let data_dir = app
@@ -250,8 +252,11 @@ pub fn run() {
             ai::set_provider_api_key,
             ai::delete_provider_api_key,
             ai::list_provider_models,
+            ai::list_gemini_models,
             ai::stream_ai_chat,
             ai::cancel_ai_stream,
+            // Update checker (GitHub Releases fallback)
+            updater::check_github_release_update,
             // Daily Spotlight wallpaper
             wallpaper::get_daily_wallpaper,
         ])

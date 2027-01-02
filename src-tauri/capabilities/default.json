@@ -12,6 +12,7 @@
         "core:window:allow-maximize",
         "core:window:allow-toggle-maximize",
         "core:window:allow-close",
-        "updater:default"
+        "updater:default",
+        "process:allow-restart"
     ]
 }
